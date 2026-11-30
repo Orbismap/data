@@ -1,13 +1,15 @@
 // Shared data proxy for Orbis (Cloudflare Worker, free plan: 100,000 requests/day).
 //
-// - Live flight data: adsb.lol, adsb.fi and OpenSky block browser requests
+// - Live flight data: adsb.lol and OpenSky block browser requests
 //   from other sites (no CORS) – the proxy adds the CORS headers.
 // - NOAA NDBC buoys and CO-OPS tide gauges (no CORS headers).
 // - Overpass (OpenStreetMap): answers are cached, so many visitors looking at the same area
 //   cost the public servers only one request.
 //
-// - Live ships: /ais is a WebSocket relay to aisstream.io. The API key lives in the worker
-//   secret AISSTREAM_KEY (Settings → Variables and Secrets → Secret), so visitors need no key.
+// - Live ships: /ais is a WebSocket; all visitors share one connection to aisstream.io (ais-hub.js). The API key lives
+//   in the worker secret AISSTREAM_KEY (Settings → Variables and Secrets → Secret), so visitors need no key.
+// - A source that answers 429 is left alone until its Retry-After is over (at most 30 min); visitors get the 429.
+// - Optional secret ADSB_LOL_KEY: free key of adsb.lol (higher daily limit), sent only to api.adsb.lol.
 //
 // Setup: see "Daten-Proxy" in README.md. Optional variable ALLOWED_ORIGINS
 // (Settings → Variables), comma separated, e.g.
@@ -16,14 +18,18 @@
 //
 // Usage: GET https://<worker>/?url=<encoded target URL>
 
+import { blockSeconds } from './limits.js';
+
+export { AisHub } from './ais-hub.js';
+
 // host → seconds an answer stays cached
 const HOSTS = {
-  'api.adsb.lol': 8,
+  // the app asks every 15 s and extrapolates positions for 30 s
+  'api.adsb.lol': 12,
   // route of a callsign (adsbdb.com), changes rarely
   'api.adsbdb.com': 3600,
   // aircraft photos (planespotters.net), cached for 24h
   'api.planespotters.net': 86400,
-  'opendata.adsb.fi': 8,
   'opensky-network.org': 30,
   'overpass-api.de': 900,
   'overpass.private.coffee': 900,
@@ -53,7 +59,12 @@ const HOSTS = {
   'api.energy-charts.info': 300,
 };
 // the worldwide OpenSky overview is large and changes slowly
-const ttlFor = (url) => (url.hostname === 'opensky-network.org' && !url.searchParams.has('lamin') ? 90 : HOSTS[url.hostname]);
+const ttlFor = (url) => {
+  if (url.hostname === 'opensky-network.org' && !url.searchParams.has('lamin')) return 90;
+  // the worldwide military list, asked for every 2 min
+  if (url.hostname === 'api.adsb.lol' && url.pathname === '/v2/mil') return 60;
+  return HOSTS[url.hostname];
+};
 
 // Small in-memory cache per worker instance. Complements Cloudflare's edge cache, which is
 // not available on every setup (e.g. *.workers.dev) – absorbs bursts of identical requests.
@@ -64,6 +75,9 @@ const UPSTREAM_TIMEOUT_MS = 20000;
 const OVERPASS_TIMEOUT_MS = 45000;
 const pending = new Map();
 
+// host → time (ms) until which it gets no requests because it answered 429. Per worker instance, like the cache.
+const blocked = new Map();
+
 // Workers-Preview-URLs der App (<alias>-orbis-site.malte9799.workers.dev) sind zusätzlich zur Liste erlaubt.
 const PREVIEW_ORIGIN = /^https:\/\/[a-z0-9-]+-orbis-site\.malte9799\.workers\.dev$/;
 const originAllowed = (allowed, origin) => allowed.includes(origin) || PREVIEW_ORIGIN.test(origin);
@@ -73,6 +87,8 @@ function cors(origin) {
     'Access-Control-Allow-Origin': origin || '*',
     'Access-Control-Allow-Methods': 'GET, OPTIONS',
     'Access-Control-Max-Age': '86400',
+    // scripts of other origins cannot read it otherwise
+    'Access-Control-Expose-Headers': 'Retry-After',
     Vary: 'Origin',
   };
 }
@@ -85,7 +101,7 @@ export default {
     const headers = cors(allowed.length ? origin : '*');
 
     if (request.method === 'OPTIONS') return new Response(null, { headers });
-    if (new URL(request.url).pathname.endsWith('/ais')) return aisRelay(request, env, headers);
+    if (new URL(request.url).pathname.endsWith('/ais')) return ais(request, env, headers);
     if (request.method !== 'GET') return new Response('Method not allowed', { status: 405, headers });
 
     let target;
@@ -103,10 +119,13 @@ export default {
     const hit = memory.get(key);
     if (hit && Date.now() - hit.at < ttl * 1000) return respond(hit, headers, ttl, 'HIT');
 
+    const wait = Math.ceil(((blocked.get(target.hostname) ?? 0) - Date.now()) / 1000);
+    if (wait > 0) return new Response('Rate limit of the source reached', { status: 429, headers: { ...headers, 'Retry-After': String(wait) } });
+
     // identical requests arriving at the same time share one upstream request
     let job = pending.get(key);
     if (!job) {
-      job = load(target, ttl).finally(() => pending.delete(key));
+      job = load(target, ttl, env).finally(() => pending.delete(key));
       pending.set(key, job);
     }
     let entry;
@@ -115,6 +134,11 @@ export default {
     } catch (e) {
       const timedOut = e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError');
       return new Response(`Upstream not reachable: ${e}`, { status: timedOut ? 504 : 502, headers });
+    }
+    if (entry.status === 429) {
+      const seconds = blockSeconds(entry.retryAfter);
+      blocked.set(target.hostname, Date.now() + seconds * 1000);
+      entry.retryAfter = String(seconds);
     }
     if (entry.status === 200) {
       memory.delete(key);
@@ -125,51 +149,17 @@ export default {
   },
 };
 
-// WebSocket relay to aisstream.io: the browser sends only {BoundingBoxes}, the worker adds the key. Message types: positions
-// (class A and B) and static data (ShipStaticData for class A, StaticDataReport for class B: name, type, dimensions).
-async function aisRelay(request, env, headers) {
+// Live ships: one Durable Object serves all visitors (see ais-hub.js).
+async function ais(request, env, headers) {
   if (request.headers.get('Upgrade') !== 'websocket') return new Response('Expected WebSocket', { status: 426, headers });
   if (!env.AISSTREAM_KEY) return new Response('AISSTREAM_KEY not configured', { status: 503, headers });
-  const upstream = (await fetch('https://stream.aisstream.io/v0/stream', { headers: { Upgrade: 'websocket' } })).webSocket;
-  if (!upstream) return new Response('aisstream.io not reachable', { status: 502, headers });
-  const [client, server] = Object.values(new WebSocketPair());
-  upstream.accept();
-  server.accept();
-  server.addEventListener('message', (ev) => {
-    try {
-      const boxes = JSON.parse(String(ev.data)).BoundingBoxes;
-      if (!Array.isArray(boxes) || boxes.length > 4) return;
-      upstream.send(
-        JSON.stringify({ APIKey: env.AISSTREAM_KEY, BoundingBoxes: boxes, FilterMessageTypes: ['PositionReport', 'StandardClassBPositionReport', 'ShipStaticData', 'StaticDataReport'] }),
-      );
-    } catch {
-      /* ignore malformed subscriptions */
-    }
-  });
-  // aisstream sends JSON as binary frames; forward them as text
-  const decoder = new TextDecoder();
-  upstream.addEventListener('message', async (ev) => {
-    const d = ev.data;
-    const text = typeof d === 'string' ? d : typeof d.text === 'function' ? await d.text() : decoder.decode(d);
-    try {
-      server.send(text);
-    } catch {
-      /* client already gone */
-    }
-  });
-  const close = () => {
-    try { server.close(); } catch { /* already closed */ }
-    try { upstream.close(); } catch { /* already closed */ }
-  };
-  server.addEventListener('close', close);
-  upstream.addEventListener('close', close);
-  upstream.addEventListener('error', close);
-  return new Response(null, { status: 101, webSocket: client });
+  return env.AIS_HUB.get(env.AIS_HUB.idFromName('world'), { locationHint: 'weur' }).fetch(request);
 }
 
-async function load(target, ttl) {
+async function load(target, ttl, env) {
+  const key = target.hostname === 'api.adsb.lol' ? env.ADSB_LOL_KEY : undefined;
   const res = await fetch(target.toString(), {
-    headers: { Accept: 'application/json', 'User-Agent': 'Orbis-Proxy/2.0 (+https://github.com/malte9799/orbis)' },
+    headers: { Accept: 'application/json', 'User-Agent': 'Orbis-Proxy/2.0 (+https://github.com/malte9799/orbis)', ...(key ? { 'x-api-key': key } : {}) },
     // fail fast with a regular (CORS-carrying) answer instead of hanging until Cloudflare
     // aborts the request with its own error page, which browsers report as a CORS failure
     signal: AbortSignal.timeout(target.hostname.startsWith('overpass') ? OVERPASS_TIMEOUT_MS : UPSTREAM_TIMEOUT_MS),

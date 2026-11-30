@@ -43,10 +43,20 @@ Der `name` in jeder `wrangler.jsonc` entspricht dem bereits deployten Worker, da
 
 | Ordner | Worker-Name | URL | Bindings / Trigger | Dashboard-Variablen |
 |---|---|---|---|---|
-| `workers/proxy` | `orbis` | `https://orbis.malte9799.workers.dev/` | - | `ALLOWED_ORIGINS`, optional `AISSTREAM_KEY` |
+| `workers/proxy` | `orbis` | `https://orbis.malte9799.workers.dev/` | Durable Object `AIS_HUB` (`AisHub`) | `ALLOWED_ORIGINS`, optional die Secrets `AISSTREAM_KEY` und `ADSB_LOL_KEY` |
 | `workers/push` | `orbis-trains` | `https://orbis-trains.malte9799.workers.dev/` | D1 `DB` (`orbis-push`), Cron `* * * * *` | `DB_CLIENT_ID`, `DB_API_KEY`, `VAPID_PUBLIC`, `VAPID_PRIVATE`, `VAPID_SUBJECT`, optional `ALLOWED_ORIGINS`, `DB_TIMETABLES_BASE`, `DB_STADA_BASE`, `DB_FASTA_BASE`. Im DB API Marketplace braucht die Anwendung Timetables, StaDa und FaSta |
 | `workers/camdir` | `orbis-cams` | `https://orbis-cams.malte9799.workers.dev/` | D1 `DB` (`orbis-camdir`) | `ADMIN_TOKEN`, optional `ALLOWED_ORIGINS` |
 | `workers/clock` | `orbis-clock` | keine (`workers_dev: false`, `fetch` antwortet 404) | R2 `LIVE` (`orbis-live`), Cron `* * * * *` | Secret `GH_DISPATCH_TOKEN` (startet die GitHub-Actions-Sammler, siehe [Sammler](#sammler-collectors-und-github-actions)); ohne Secret loggt die Uhr das einmal und spiegelt weiter |
+
+### Proxy: Schiffe und Limits
+
+**Schiffe (`/ais`, `workers/proxy/src/ais-hub.js`):** aisstream.io erlaubt 3 Verbindungen pro Konto und keine direkt aus dem Browser. Ein Durable Object (`AisHub`, eine Instanz, `world`) hält deshalb **eine** komprimierte Verbindung für alle Besucher. Es abonniert deren Gebiete zusammen (höchstens 20 Rechtecke, Änderungen höchstens alle 2 s) und schickt jedem nur die Schiffe aus seinem Gebiet. Neue Besucher bekommen sofort die bekannten Schiffe der letzten 30 min. Der Verbindungsaufbau dauerte bei einer Messung im November 2026 rund 15 s. Darum bleibt die Verbindung ohne Besucher noch 60 s offen, ein Versuch wird nach 45 s abgebrochen. Nach Fehlern wächst die Pause von 2 s auf 60 s. Höchstens 200 Besucher gleichzeitig.
+
+**Tagesbremse:** Durable Objects haben im Free-Tarif 100.000 Anfragen (20 eingehende WebSocket-Nachrichten zählen als eine) und 13.000 GB-s pro Tag. Eine dauerhaft aktive Instanz braucht rund 11.000 GB-s, **weitere dauerhaft aktive Durable Objects im Konto passen also nicht dazu**. Beide Grenzen gelten für das ganze Konto, also auch für die Spielräume (`games-rooms`, Projekt `games`): Deren Verbindungen nutzen Hibernation und brauchen im Leerlauf keine GB-s, ihre Nachrichten zählen aber mit. Läuft der Hub den ganzen Tag, bleiben rund 1.900 GB-s, das sind etwa vier Stunden für einen aktiven Raum. Ist eine Grenze erreicht, können beide bis 0 Uhr UTC ausfallen. Ob Nachrichten einer selbst geöffneten Verbindung mitzählen, ist nicht dokumentiert. Der Hub geht davon aus und trennt aisstream bei 1,2 Mio. Nachrichten bis 0 Uhr UTC, damit 40 % für die Spielräume frei bleiben. Der Zähler wird alle 5.000 Nachrichten und beim Trennen gespeichert. Mit Workers Free schlagen Zugriffe über dem Limit fehl und kosten nichts. In einem bezahlten Tarif könnten sie Geld kosten: vor einem Wechsel prüfen.
+
+**Deploy:** Der erste Deploy legt die Klasse per Migration (`ais-hub`) an. Auf eine Version davor kann man nicht per Rollback zurück. Dafür braucht es einen neuen Deploy. Die Migration dabei nicht entfernen.
+
+**Limits der Quellen:** Antwortet eine Quelle mit 429, fragt der Proxy sie erst nach `Retry-After` wieder (1 s bis 30 min, ohne Angabe 60 s) und gibt die 429 mit der Wartezeit an die App weiter. Das gilt je Worker-Instanz. `ADSB_LOL_KEY` ist ein optionaler Schlüssel von adsb.lol und wird nur an `api.adsb.lol` geschickt. adsb.fi ist nicht freigegeben, weil die Daten nur persönlich und nicht kommerziell genutzt werden dürfen.
 
 ### D1 (Push und Camdir)
 
@@ -278,7 +288,7 @@ Stand 2026-11, gegen Cloudflare-Doku prüfen.
 
 | Dienst | Limit (Free) |
 |---|---|
-| R2 | 10 GB Speicher, 1 Mio Class-A- und 10 Mio Class-B-Operationen pro Monat, Egress frei |
+| R2 (alles über dem Freikontingent wird berechnet, keine feste Grenze) | 10 GB Speicher, 1 Mio Class-A- und 10 Mio Class-B-Operationen pro Monat, Egress frei |
 | Workers | 100.000 Requests/Tag, 10 ms CPU pro Aufruf, 50 Subrequests pro Aufruf |
 | KV | 1.000 Writes/Tag |
 | D1 | 5 GB Speicher |
