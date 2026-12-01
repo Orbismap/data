@@ -1,18 +1,23 @@
 name: OSM planet
 
-# OSM-Daten (Kameras/CCTV, Blitzer, ALPR, Webcams, Windräder, Ressourcen, Fahrradparkplätze, Bäume, Dächer, Netzpläne) als PMTiles, eine Datei je Thema weltweit
+# OSM-Daten (Kameras/CCTV, Blitzer, ALPR, Webcams, Windräder, Ressourcen, Fahrradparkplätze, Orte, Bäume, Dächer, Netzpläne) als PMTiles, eine Datei je Thema weltweit
 # (collectors/osm-tiles.mjs, Themen-Registry collectors/osm-themes.mjs). Läuft einmal im Monat (1. um 03:17 UTC) und auf Anforderung.
-#   build    zwei Jobs parallel, je eigene Platte (der Planet ist ~90 GB, der Runner hat nach dem Aufräumen ~110 GB):
+#   build    drei Jobs parallel, je eigene Platte (der Planet ist ~90 GB, der Runner hat nach dem Aufräumen ~110 GB):
 #              nodes = Gruppen points + trees + netz (Punkte und Linien-Relationen in einem gestreamten Durchgang, je ein weiterer
 #                      für die Knoten der Baumreihen/Hecken und der Haltepunkte, dazu die Flächen der Fahrradparkplätze)
 #              roofs = Gruppe roofs (osmium braucht die Datei auf der Platte, zwei Durchgänge)
+#              orte  = Gruppe orte: Läden, Lokale, Apotheken … (Knoten gestreamt, Wege und Flächen über osmium export wie bei roofs; rund 20 Mio.
+#                      Orte, ~1-1,6 GB, deshalb ein eigener Job: der Polygon-Durchgang braucht die Platte für sich)
 #            Jeder Job lädt den Planeten (planet-latest.osm.pbf) vom ersten Mirror, der geht (gwdg ~145 MB/s, dann planet.openstreetmap.org,
 #            dann fau), filtert, löscht den Planeten nach dem letzten Durchgang, baut mit tippecanoe die Welt-Dateien (<thema>-<datum>.pmtiles)
 #            und lädt sie nach orbis-osm (neue Namen: nichts Laufendes wird überschrieben). meta.json wird dabei NICHT angefasst.
-#   publish  nur wenn beide Jobs durch sind: führt deren Teil-Dateien zu meta.json zusammen (der Verweis, den die App liest), lädt sie als
+#            `publish` verlangt einen Teil je Gruppe der Registry: scheitert EIN Job (auch `orte`), bleibt der ganze Stand der App einen Monat alt.
+#   publish  nur wenn alle Jobs durch sind: führt deren Teil-Dateien zu meta.json zusammen (der Verweis, den die App liest), lädt sie als
 #            letztes hoch und löscht abgelöste Versionen, deren CDN-Cachezeit (24 h) vorbei ist (die gerade abgelösten: osm-cleanup.yml). Scheitert ein Job, bleibt meta.json
 #            und damit der Stand der App unverändert (die neuen Dateien liegen dann ungenutzt im Bucket, der nächste Lauf ersetzt sie).
 # In R2 liegen nur die fertigen Welt-Dateien (+ heat/cctv.json, meta.json, LICENSE.txt). R2-Zugangsdaten sind Pflicht.
+# Probelauf: workflow_dispatch mit dry_run = true baut alles mit dem echten Planeten, lädt aber nichts nach R2 und veröffentlicht nichts
+# (Laufzeit, freie Platte, Größe und Anzahl stehen in der Zusammenfassung). Dafür braucht es keine R2-Zugangsdaten.
 
 on:
   schedule:
@@ -20,6 +25,11 @@ on:
   repository_dispatch:
     types: [osm-planet]
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Probelauf: bauen, aber nichts nach R2 laden und nicht veröffentlichen'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -50,9 +60,12 @@ jobs:
             groups: points,trees,netz
           - name: roofs
             groups: roofs
+          - name: orte
+            groups: orte
     steps:
-      # fail before the hours of work, not after
+      # fail before the hours of work, not after (a dry run needs no credentials)
       - name: R2 credentials
+        if: ${{ github.event.inputs.dry_run != 'true' }}
         run: |
           if [ -z "$R2_ACCOUNT_ID" ] || [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
             echo '::error::R2 credentials missing - the world files go to the bucket orbis-osm'
@@ -86,6 +99,7 @@ jobs:
             jq -r '.sets | to_entries[] | "| \(.key) | \(.value.bytes) | \(.value.features) |"' "parts/${{ matrix.name }}.json"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload to R2 (orbis-osm), without meta.json
+        if: ${{ github.event.inputs.dry_run != 'true' }}
         run: |
           aws s3 sync work/dist s3://orbis-osm/ --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
             --cache-control "public, max-age=86400" --only-show-errors
@@ -97,6 +111,7 @@ jobs:
 
   publish:
     needs: build
+    if: ${{ github.event.inputs.dry_run != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
