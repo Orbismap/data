@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error plain .mjs collector
-import { FIELDS, LINES, lineFeature, metres, parseNode, parseWay, parseRelation, parseEnforcement, simplify, toFeature, treeLineRecord, treeRecord, SET_ZOOM, SETS, FILES, GROUPS, THEMES, FORMAT, retireVersions, roofFeature, retryAfterSeconds, backoffMs, download, downloadFirst, MirrorUnreachable, publish, PLANET_MIRRORS, parkingRecord, parkingArea, ringCentre, parkingKeys, clusterPoints } from './osm-tiles.mjs';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { FIELDS, LINES, lineFeature, metres, parseNode, parseWay, parseRelation, parseEnforcement, simplify, toFeature, treeLineRecord, treeRecord, SET_ZOOM, SETS, FILES, GROUPS, THEMES, FORMAT, retireVersions, roofFeature, retryAfterSeconds, backoffMs, download, downloadFirst, MirrorUnreachable, publish, PLANET_MIRRORS, parkingRecord, parkingArea, ringCentre, parkingKeys, clusterPoints, orteCategory, orteRecord, orteArea, orteFilter, isOrt, ORTE_FIELDS } from './osm-tiles.mjs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -77,7 +77,7 @@ describe('tree_lines layer', () => {
 
 describe('registry', () => {
   it('keeps the files, layers and fields the client reads', () => {
-    expect(SETS).toEqual(['cctv', 'blitzer', 'alpr', 'webcam', 'wind', 'resource', 'fahrradparken', 'trees']);
+    expect(SETS).toEqual(['cctv', 'blitzer', 'alpr', 'webcam', 'wind', 'resource', 'fahrradparken', 'orte', 'trees']);
     expect(FILES).toEqual([...SETS, 'roofs', 'netz-region', 'netz-stadt', 'netz-stadt-tram']);
     expect(THEMES['netz_stadt-tram_stations']).toMatchObject({ file: 'netz-stadt-tram', layer: 'stations' });
     expect(FIELDS.cctv).toEqual(['dir', 'surveillance', 'ctype', 'mount', 'guard', 'operator', 'id']);
@@ -97,9 +97,10 @@ describe('registry', () => {
     }
   });
 
-  it('roofs and trees are z15 only, the groups are the units of the two jobs', () => {
+  it('roofs and trees are z15 only, orte z14 only, the groups are the units of the jobs', () => {
     expect(THEMES.roofs.zoom).toEqual([15, 15]);
-    expect(GROUPS).toEqual({ points: ['cctv', 'blitzer', 'alpr', 'webcam', 'wind', 'resource', 'fahrradparken'], trees: ['trees'], roofs: ['roofs'], netz: ['netz-region', 'netz-stadt', 'netz-stadt-tram'] });
+    expect(THEMES.orte.zoom).toEqual([14, 14]);
+    expect(GROUPS).toEqual({ points: ['cctv', 'blitzer', 'alpr', 'webcam', 'wind', 'resource', 'fahrradparken'], orte: ['orte'], trees: ['trees'], roofs: ['roofs'], netz: ['netz-region', 'netz-stadt', 'netz-stadt-tram'] });
   });
 });
 
@@ -289,13 +290,14 @@ describe('publish', () => {
     const dir = mkdtempSync(join(tmpdir(), 'osm-parts-'));
     write(dir, 'nodes.json', { groups: ['points', 'trees', 'netz'], dataAt: t0 - 3600e3, files: { cctv: 'cctv-2026-12-02.pmtiles', trees: 'trees-2026-12-02.pmtiles' }, sets: { cctv: { bytes: 5, features: 2 }, trees: { bytes: 7, features: 3 } }, heatCells: { cctv: 4 } });
     write(dir, 'roofs.json', { groups: ['roofs'], dataAt: t0 - 7200e3, files: { roofs: 'roofs-2026-12-02.pmtiles' }, sets: { roofs: { bytes: 9, features: 1 } } });
+    write(dir, 'orte.json', { groups: ['orte'], dataAt: t0 - 5400e3, files: { orte: 'orte-2026-12-02.pmtiles' }, sets: { orte: { bytes: 11, features: 6 } } });
     return dir;
   };
 
-  it('joins the parts of both jobs to one meta.json', () => {
+  it('joins the parts of all jobs to one meta.json', () => {
     const out = mkdtempSync(join(tmpdir(), 'osm-dist-'));
     const meta = publish(parts(), out, { date: '2026-12-02', now: t0 });
-    expect(Object.keys(meta.files).sort()).toEqual(['cctv', 'roofs', 'trees']);
+    expect(Object.keys(meta.files).sort()).toEqual(['cctv', 'orte', 'roofs', 'trees']);
     expect(meta.sets.roofs.bytes).toBe(9);
     expect(meta.heatCells).toBe(4);
     expect(meta.oldest).toBe(t0 - 7200e3);
@@ -308,6 +310,12 @@ describe('publish', () => {
     const dir = mkdtempSync(join(tmpdir(), 'osm-parts-'));
     write(dir, 'roofs.json', { groups: ['roofs'], files: { roofs: 'roofs-2026-12-02.pmtiles' }, sets: {} });
     expect(() => publish(dir, mkdtempSync(join(tmpdir(), 'osm-dist-')), { now: t0 })).toThrow(/points/);
+  });
+
+  it('refuses to publish without the places job: the public files would lose `orte`', () => {
+    const dir = parts();
+    rmSync(join(dir, 'orte.json'));
+    expect(() => publish(dir, mkdtempSync(join(tmpdir(), 'osm-dist-')), { now: t0 })).toThrow(/orte/);
   });
 
   it('the superseded versions are retired, deleted after the cache time', () => {
@@ -331,5 +339,80 @@ describe('publish', () => {
     expect(Object.keys(m)).toEqual(expect.arrayContaining(['cctv-2026-12-02.pmtiles', 'roofs-2026-12-02.pmtiles', 'meta.json', 'LICENSE.txt', 'other.json']));
     expect(m['roofs-2026-12-02.pmtiles']).toMatchObject({ bytes: 9, license: expect.stringContaining('ODbL') });
     expect(m['old.pmtiles']).toBeUndefined();
+  });
+});
+
+describe('orte', () => {
+  const node = (opl: string) => parseNode(opl)!;
+
+  it('takes the first category in the list; unknown objects and non-shops are no place', () => {
+    expect(orteCategory({ amenity: 'pharmacy', healthcare: 'pharmacy' })?.id).toBe('apotheke');
+    expect(orteCategory({ shop: 'bakery' })?.id).toBe('supermarkt'); // before the catch-all `shop`
+    expect(orteCategory({ shop: 'shoes' })?.id).toBe('laden');
+    expect(orteCategory({ shop: 'vacant' })).toBeNull();
+    expect(orteCategory({ craft: 'carpenter' })?.id).toBe('dienst');
+    expect(orteCategory({ office: 'government' })?.id).toBe('amt'); // before the catch-all `office`
+    expect(orteCategory({ amenity: 'bench' })).toBeNull();
+    expect(orteCategory({ amenity: 'restaurant', shop: 'no' })?.id).toBe('essen');
+  });
+
+  it('needs a name, except where the category makes sense without one', () => {
+    expect(isOrt({ amenity: 'cafe' })).toBe(false);
+    expect(isOrt({ amenity: 'cafe', brand: 'Starbucks' })).toBe(true); // brand stands in for the name
+    expect(isOrt({ amenity: 'toilets' })).toBe(true);
+    expect(isOrt({ amenity: 'atm' })).toBe(true);
+  });
+
+  it('node: typed fields, junk and missing values left out, no e-mail', () => {
+    const n = node('n42 x8.681234 y50.11 Tamenity=restaurant,name=Aida,opening_hours=Mo-Sa%20%11:30-21:00,phone=+49%20%30%20%318%20%06%20%750;+49%201,website=https://aida.example/,email=a@b.de,contact:email=c@d.de,addr:street=Hauptstr.,addr:housenumber=5,addr:postcode=60311,addr:city=Frankfurt,wheelchair=maybe,cuisine=italian');
+    const rec = orteRecord(n);
+    expect(toFeature('orte', rec!).properties).toEqual({ cat: 'essen', name: 'Aida', hours: 'Mo-Sa 11:30-21:00', phone: '+49 30 318 06 750', website: 'https://aida.example/', addr: 'Hauptstr. 5, 60311 Frankfurt', cuisine: 'italian', kind: 'restaurant', id: 42 });
+    expect(JSON.stringify(rec)).not.toMatch(/@/);
+    expect(ORTE_FIELDS).toEqual(THEMES.orte.fields);
+  });
+
+  it('keeps no phone number of craft and office entries', () => {
+    const rec = orteRecord(node('n7 x8 y50 Tcraft=carpenter,name=Schreinerei%20%Mayer,phone=+49%20%69%20%123456,website=https://mayer.example'));
+    expect(toFeature('orte', rec!).properties).toEqual({ cat: 'dienst', name: 'Schreinerei Mayer', website: 'https://mayer.example', kind: 'carpenter', id: 7 });
+    // doctors keep theirs
+    expect(toFeature('orte', orteRecord(node('n8 x8 y50 Tamenity=doctors,name=Dr.%20%Lang,phone=+49%20%69%20%99999'))!).properties.phone).toBe('+49 69 99999');
+  });
+
+  it('drops values that are no phone number or web address, caps long hours', () => {
+    const p = toFeature('orte', orteRecord(node('n9 x8 y50 Tshop=kiosk,name=Kiosk,phone=nach%20%Vereinbarung,website=siehe%20%Aushang,opening_hours=' + 'x'.repeat(301)))!).properties;
+    expect(p).toEqual({ cat: 'supermarkt', name: 'Kiosk', kind: 'kiosk', id: 9 });
+  });
+
+  it('a brand that differs from the name is kept', () => {
+    expect(toFeature('orte', orteRecord(node('n3 x8 y50 Tshop=supermarket,name=REWE%20%Müller,brand=REWE'))!).properties.brand).toBe('REWE');
+    expect(toFeature('orte', orteRecord(node('n4 x8 y50 Tshop=supermarket,name=REWE,brand=REWE'))!).properties.brand).toBeUndefined();
+  });
+
+  it('area: one point in the middle, osm w/r, nothing for what osmium also exports', () => {
+    const ring = [[8, 50], [8.002, 50], [8.002, 50.001], [8, 50.001], [8, 50]];
+    const poly = (props: Record<string, string | number>) => ({ properties: props, geometry: { type: 'Polygon', coordinates: [ring] } });
+    expect(orteArea(poly({ '@type': 'way', '@id': 5, amenity: 'cafe', name: 'Bar' }))).toEqual({ type: 'Feature', geometry: { type: 'Point', coordinates: [8.001, 50.0005] }, properties: { cat: 'cafe', name: 'Bar', kind: 'cafe', osm: 'w', id: 5 } });
+    expect(orteArea(poly({ '@type': 'relation', '@id': 6, shop: 'mall', name: 'Center' }))!.properties.osm).toBe('r');
+    expect(orteArea(poly({ building: 'yes' }))).toBeNull();
+    expect(orteArea(poly({ amenity: 'cafe' }))).toBeNull(); // nameless
+  });
+
+  it('filters: all values of shop, craft and office, the listed values of the other keys; the same for nodes, ways and relations', () => {
+    const n = orteFilter('n');
+    expect(n).toContain('n/shop');
+    expect(n).toContain('n/craft');
+    expect(n).toContain('n/office');
+    expect(n.find((f) => f.startsWith('n/amenity='))).toContain('restaurant');
+    expect(n.find((f) => f.startsWith('n/amenity='))).not.toContain('bench');
+    expect(orteFilter('w')).toEqual(n.map((f) => f.replace('n/', 'w/')));
+    expect(THEMES.orte_areas.filter).toEqual([...orteFilter('w'), ...orteFilter('r')]);
+  });
+
+  it('both sources fill one layer of one file', () => {
+    expect(THEMES.orte).toMatchObject({ file: 'orte', layer: 'orte', group: 'orte', geometry: 'point' });
+    expect(THEMES.orte_areas).toMatchObject({ file: 'orte', layer: 'orte', group: 'orte', geometry: 'polygon', attributes: 'type,id' });
+    // a dense city centre has far more places than a tile may hold by default: nothing may be dropped
+    expect(THEMES.orte.tippecanoe).toEqual(expect.arrayContaining(['--no-tile-size-limit', '--no-feature-limit']));
+    expect(THEMES.orte.tippecanoe).not.toContain('--drop-densest-as-needed');
   });
 });

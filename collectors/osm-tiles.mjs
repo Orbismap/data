@@ -26,9 +26,9 @@ import { createInterface } from 'node:readline';
 import { once } from 'node:events';
 import { RULES } from './manifest.mjs';
 import { NET_VARIANTS, modeOf, netzplan, stopMembers } from './netzplan.mjs';
-import { THEMES, FILES, GROUPS, sourcesOf, lineFeature, treeLineRecord, parseNode, parseWay, parseRelation, parseEnforcement, metres, simplify, treeRecord, record, speedRecord, alprRecord, webcamRecord, windRecord, resourceRecord, LINE_FIELDS, LINE_TOLERANCE, ROOF_KEEP, ROOF_TAGS, roofFeature, fieldDefault, recordFeature, parkingRecord, parkingArea, parkingKeys, ringCentre, PARKING_FIELDS, PARKING_AREA_LAYER, PARKING_STEPS } from './osm-themes.mjs';
+import { THEMES, FILES, GROUPS, sourcesOf, lineFeature, treeLineRecord, parseNode, parseWay, parseRelation, parseEnforcement, metres, simplify, treeRecord, record, speedRecord, alprRecord, webcamRecord, windRecord, resourceRecord, LINE_FIELDS, LINE_TOLERANCE, ROOF_KEEP, ROOF_TAGS, roofFeature, fieldDefault, recordFeature, parkingRecord, parkingArea, parkingKeys, ringCentre, PARKING_FIELDS, PARKING_AREA_LAYER, PARKING_STEPS, ORTE_CATEGORIES, ORTE_FIELDS, orteCategory, orteRecord, orteArea, orteFilter, isOrt } from './osm-themes.mjs';
 
-export { THEMES, FILES, GROUPS, sourcesOf, lineFeature, treeLineRecord, parseNode, parseWay, parseRelation, parseEnforcement, metres, simplify, treeRecord, record, speedRecord, alprRecord, webcamRecord, windRecord, resourceRecord, LINE_FIELDS, LINE_TOLERANCE, ROOF_KEEP, ROOF_TAGS, roofFeature, fieldDefault, parkingRecord, parkingArea, parkingKeys, ringCentre, PARKING_FIELDS, PARKING_AREA_LAYER, PARKING_STEPS };
+export { THEMES, FILES, GROUPS, sourcesOf, lineFeature, treeLineRecord, parseNode, parseWay, parseRelation, parseEnforcement, metres, simplify, treeRecord, record, speedRecord, alprRecord, webcamRecord, windRecord, resourceRecord, LINE_FIELDS, LINE_TOLERANCE, ROOF_KEEP, ROOF_TAGS, roofFeature, fieldDefault, parkingRecord, parkingArea, parkingKeys, ringCentre, PARKING_FIELDS, PARKING_AREA_LAYER, PARKING_STEPS, ORTE_CATEGORIES, ORTE_FIELDS, orteCategory, orteRecord, orteArea, orteFilter, isOrt };
 
 /** the planet from these mirrors, in this order (measured 2026-11: gwdg ~145 MB/s, planet.openstreetmap.org ~45, fau ~27, bbbike ~10) */
 export const PLANET_MIRRORS = [

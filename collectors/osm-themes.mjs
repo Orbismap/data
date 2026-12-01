@@ -370,6 +370,131 @@ export function parkingArea(f) {
   return [point, outline];
 }
 
+// --- places (shops, cafés, pharmacies …) ---------------------------------------------------------------------------------
+
+/**
+ * Categories of the places layer, in priority order: the first category that matches a tag of the object wins. `match` lists
+ * `key=value` (a value of '' = any value of that key). `noName`: sensible without a name (toilets, cash machines …).
+ * `noPhone`: no phone number (craft and office entries are often sole traders: the number stays in OpenStreetMap, not in our file).
+ * The ids are what the app's quick filters ("Apotheke") and symbols are keyed by (orbis-map, src/data/orte.ts).
+ */
+export const ORTE_CATEGORIES = [
+  { id: 'essen', match: ['amenity=restaurant', 'amenity=fast_food', 'amenity=food_court'] },
+  { id: 'cafe', match: ['amenity=cafe', 'amenity=ice_cream'] },
+  { id: 'bar', match: ['amenity=bar', 'amenity=pub', 'amenity=biergarten', 'amenity=nightclub'] },
+  { id: 'supermarkt', match: ['shop=supermarket', 'shop=convenience', 'shop=bakery', 'shop=butcher', 'shop=greengrocer', 'shop=beverages', 'shop=kiosk', 'shop=deli', 'shop=health_food'] },
+  { id: 'apotheke', match: ['amenity=pharmacy', 'healthcare=pharmacy'] },
+  { id: 'arzt', match: ['amenity=doctors', 'amenity=dentist', 'amenity=clinic', 'amenity=hospital', 'healthcare=doctor', 'healthcare=dentist', 'healthcare=clinic', 'healthcare=hospital', 'healthcare=physiotherapist', 'healthcare=optometrist'] },
+  { id: 'tanken', noName: true, match: ['amenity=fuel', 'amenity=charging_station'] },
+  { id: 'geld', noName: true, match: ['amenity=bank', 'amenity=atm'] },
+  { id: 'wc', noName: true, match: ['amenity=toilets'] },
+  { id: 'unterkunft', match: ['tourism=hotel', 'tourism=hostel', 'tourism=guest_house', 'tourism=motel', 'tourism=apartment', 'tourism=camp_site'] },
+  { id: 'sehenswert', match: ['tourism=attraction', 'tourism=museum', 'tourism=gallery', 'tourism=viewpoint', 'tourism=zoo', 'tourism=theme_park', 'tourism=aquarium'] },
+  { id: 'post', noName: true, match: ['amenity=post_office', 'amenity=parcel_locker'] },
+  { id: 'bildung', match: ['amenity=library', 'amenity=school', 'amenity=kindergarten', 'amenity=university', 'amenity=college', 'amenity=theatre', 'amenity=cinema', 'amenity=arts_centre'] },
+  { id: 'amt', match: ['amenity=townhall', 'amenity=police', 'amenity=fire_station', 'office=government', 'amenity=courthouse'] },
+  { id: 'sport', match: ['leisure=fitness_centre', 'leisure=sports_centre', 'leisure=swimming_pool', 'leisure=playground', 'leisure=park', 'leisure=garden'] },
+  { id: 'laden', match: ['shop='] },
+  { id: 'dienst', noPhone: true, match: ['craft=', 'office=', 'amenity=car_rental', 'amenity=car_wash', 'amenity=bicycle_rental', 'amenity=laundry'] },
+];
+
+/** values of `shop` that are no shop */
+const NOT_A_SHOP = new Set(['vacant', 'no', 'yes']);
+const NO_VALUE = new Set(['no', 'none']);
+/** `key=value` → index of its category; `key` → index of the category that takes any value of the key */
+const ORTE_VALUE = new Map();
+const ORTE_ANY = new Map();
+ORTE_CATEGORIES.forEach((c, i) => {
+  for (const m of c.match) {
+    const [k, v] = m.split('=');
+    if (v === '') ORTE_ANY.set(k, Math.min(i, ORTE_ANY.get(k) ?? Infinity));
+    else ORTE_VALUE.set(m, Math.min(i, ORTE_VALUE.get(m) ?? Infinity));
+  }
+});
+/** the OSM keys that can make an object a place */
+export const ORTE_KEYS = [...new Set(ORTE_CATEGORIES.flatMap((c) => c.match.map((m) => m.split('=')[0])))];
+
+/** the category of an object (its tags) or null; the first in the list that any tag matches */
+export function orteCategory(t) {
+  let best = Infinity;
+  for (const k of ORTE_KEYS) {
+    const v = t[k];
+    if (!v || NO_VALUE.has(v)) continue;
+    const a = ORTE_VALUE.get(`${k}=${v}`);
+    if (a !== undefined && a < best) best = a;
+    const b = ORTE_ANY.get(k);
+    if (b !== undefined && b < best && !(k === 'shop' && NOT_A_SHOP.has(v))) best = b;
+  }
+  return best === Infinity ? null : ORTE_CATEGORIES[best];
+}
+
+const ORTE_NAME_MAX = 100;
+/** name of a place: its name, else brand or operator; '' when it has none */
+const orteName = (t) => short(t.name ?? t.brand ?? t.operator ?? '', ORTE_NAME_MAX);
+/** a place is kept when it has a name, or its category makes sense without one */
+export const isOrt = (t) => {
+  const c = orteCategory(t);
+  return !!c && (c.noName || orteName(t) !== '');
+};
+
+/** a phone number: the first of several, digits and the usual separators only */
+const phoneOf = (v) => {
+  const first = (v ?? '').split(';')[0].trim();
+  return first.length <= 30 && /^\+?[\d\s()./-]{5,}$/.test(first) ? first : '';
+};
+/** a web address: the first of several, no spaces */
+const webOf = (v) => {
+  const first = (v ?? '').split(';')[0].trim();
+  return first.length <= 120 && /^(https?:\/\/)?[^\s/]+\.[^\s/]+/i.test(first) ? first : '';
+};
+
+export const ORTE_FIELDS = ['cat', 'name', 'hours', 'phone', 'website', 'addr', 'brand', 'wheelchair', 'cuisine', 'kind', 'osm', 'id'];
+
+/**
+ * place record: [lon, lat, category, name, opening_hours, phone, website, address, brand, wheelchair yes|limited|no, cuisine, kind,
+ * osm ''|'w'|'r' ('' = node), OSM id] – or null (no place, or nameless where a name is needed). No e-mail addresses at all; no phone
+ * numbers for craft and office entries.
+ */
+export function orteRecord({ id, x, y, tags: t }, osm = '') {
+  const c = orteCategory(t);
+  if (!c) return null;
+  const name = orteName(t);
+  if (!name && !c.noName) return null;
+  const street = [t['addr:street'], t['addr:housenumber']].filter(Boolean).join(' ');
+  const town = [t['addr:postcode'], t['addr:city']].filter(Boolean).join(' ');
+  const brand = short(t.brand ?? '', 60);
+  const hours = (t.opening_hours ?? '').trim();
+  return [
+    r5(x), r5(y), c.id, name, hours.length <= 300 ? hours : '', c.noPhone ? '' : phoneOf(t.phone ?? t['contact:phone']), webOf(t.website ?? t['contact:website']),
+    short([street, town].filter(Boolean).join(', '), 120), brand !== name ? brand : '', oneOf(t.wheelchair, ['yes', 'limited', 'no']), short(t.cuisine ?? '', 60),
+    short(t.amenity ?? t.shop ?? t.tourism ?? t.healthcare ?? t.leisure ?? t.craft ?? t.office ?? '', 40), osm, Number(id),
+  ];
+}
+
+/** A place mapped as an area (`osmium export -a type,id`): one point in the middle of it, or null. A multipolygon with several parts gets its point in the first. */
+export function orteArea(f) {
+  const t = f.properties ?? {}, g = f.geometry;
+  if (!isOrt(t) || (g?.type !== 'Polygon' && g?.type !== 'MultiPolygon')) return null;
+  const [x, y] = ringCentre((g.type === 'Polygon' ? g.coordinates : g.coordinates[0])[0]);
+  const rec = orteRecord({ id: t['@id'], x, y, tags: t }, t['@type'] === 'relation' ? 'r' : 'w');
+  return rec && recordFeature(ORTE_FIELDS, rec);
+}
+
+/** osmium tags-filter expressions of the places for the objects of one type prefix (`n`, `w`, `r`): `shop`, `craft`, `office` with any value, the others with their values */
+export function orteFilter(prefix) {
+  const byKey = new Map();
+  for (const c of ORTE_CATEGORIES) {
+    for (const m of c.match) {
+      const [k, v] = m.split('=');
+      const cur = byKey.get(k) ?? new Set();
+      if (v === '') cur.add('*');
+      else cur.add(v);
+      byKey.set(k, cur);
+    }
+  }
+  return [...byKey].map(([k, vs]) => (vs.has('*') ? `${prefix}/${k}` : `${prefix}/${k}=${[...vs].join(',')}`));
+}
+
 // --- the registry --------------------------------------------------------------------------------------------------------
 
 /** refines the kind of speed cameras by their enforcement relations (relations come after all nodes in the stream) */
@@ -407,6 +532,10 @@ export const THEMES = {
   // bicycle parking: nodes from the stream, areas (ways and multipolygons) through osmium export; both in the layer `fahrradparken`
   fahrradparken: { ...POINT_RES, ...PARKING_RES, file: 'fahrradparken', layer: 'fahrradparken', group: 'points', filter: ['n/amenity=bicycle_parking'], match: (t) => t.amenity === 'bicycle_parking', record: parkingRecord, fields: PARKING_FIELDS },
   fahrradparken_areas: { ...PARKING_RES, geometry: 'polygon', file: 'fahrradparken', layer: 'fahrradparken', group: 'points', filter: ['w/amenity=bicycle_parking', 'r/amenity=bicycle_parking'], attributes: 'type,id', polygonFeature: parkingArea },
+  // places: nodes from the stream, areas (ways and multipolygons) through osmium export, one point each, both in the layer `orte`. Z14 only (the app
+  // reads that tile; the map overzooms it). Nothing is dropped (a dense city centre has tens of thousands), so no -M/-O/--drop-densest-as-needed
+  orte: { geometry: 'point', zoom: [14, 14], tippecanoe: ['-r1', '-b', '0', '--no-tile-size-limit', '--no-feature-limit'], file: 'orte', layer: 'orte', group: 'orte', filter: orteFilter('n'), match: isOrt, record: orteRecord, fields: ORTE_FIELDS },
+  orte_areas: { geometry: 'polygon', zoom: [14, 14], tippecanoe: ['-r1', '-b', '0', '--no-tile-size-limit', '--no-feature-limit'], file: 'orte', layer: 'orte', group: 'orte', filter: [...orteFilter('w'), ...orteFilter('r')], attributes: 'type,id', polygonFeature: orteArea },
   // single trees for the 3D view, z15 only (the map overzooms it; z16 would store every tree twice); no id (the position is enough), no genus (the app derives it from species)
   trees: { ...POINT_RES, zoom: [15, 15], file: 'trees', layer: 'trees', group: 'trees', filter: ['n/natural=tree'], match: (t) => t.natural === 'tree', record: treeRecord, fields: ['species', 'height', 'circumference', 'leaf_type', 'leaf_cycle'] },
   // second layer of trees.pmtiles: rows of trees and hedges as lines
