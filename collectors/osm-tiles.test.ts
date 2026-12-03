@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error plain .mjs collector
-import { FIELDS, LINES, lineFeature, metres, parseNode, parseWay, parseRelation, parseEnforcement, simplify, toFeature, treeLineRecord, treeRecord, SET_ZOOM, SETS, FILES, GROUPS, THEMES, FORMAT, retireVersions, roofFeature, retryAfterSeconds, backoffMs, download, downloadFirst, MirrorUnreachable, publish, PLANET_MIRRORS, parkingRecord, parkingArea, ringCentre, parkingKeys, clusterPoints, orteCategory, orteRecord, orteArea, orteFilter, isOrt, ORTE_FIELDS } from './osm-tiles.mjs';
+import { FIELDS, LINES, lineFeature, lineFeatureOf, bridgeLineRecord, bridgeLineFeature, bridgeArea, stepsRecord, stepsFeature, inclineOf, handrailOf, isBridgeLine, isStepsLine, metres, parseNode, parseWay, parseRelation, parseEnforcement, simplify, toFeature, treeLineRecord, treeRecord, SET_ZOOM, SETS, FILES, GROUPS, THEMES, FORMAT, retireVersions, roofFeature, retryAfterSeconds, backoffMs, download, downloadFirst, MirrorUnreachable, publish, PLANET_MIRRORS, parkingRecord, parkingArea, ringCentre, parkingKeys, clusterPoints, orteCategory, orteRecord, orteArea, orteFilter, isOrt, ORTE_FIELDS } from './osm-tiles.mjs';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -78,7 +78,7 @@ describe('tree_lines layer', () => {
 describe('registry', () => {
   it('keeps the files, layers and fields the client reads', () => {
     expect(SETS).toEqual(['cctv', 'blitzer', 'alpr', 'webcam', 'wind', 'resource', 'fahrradparken', 'orte', 'trees']);
-    expect(FILES).toEqual([...SETS, 'roofs', 'netz-region', 'netz-stadt', 'netz-stadt-tram']);
+    expect(FILES).toEqual([...SETS, 'brunnel', 'roofs', 'netz-region', 'netz-stadt', 'netz-stadt-tram']);
     expect(THEMES['netz_stadt-tram_stations']).toMatchObject({ file: 'netz-stadt-tram', layer: 'stations' });
     expect(FIELDS.cctv).toEqual(['dir', 'surveillance', 'ctype', 'mount', 'guard', 'operator', 'id']);
     expect(FIELDS.blitzer).toEqual(['dir', 'kind', 'speed', 'operator', 'ref', 'id']);
@@ -100,7 +100,7 @@ describe('registry', () => {
   it('roofs and trees are z15 only, orte z14 only, the groups are the units of the jobs', () => {
     expect(THEMES.roofs.zoom).toEqual([15, 15]);
     expect(THEMES.orte.zoom).toEqual([14, 14]);
-    expect(GROUPS).toEqual({ points: ['cctv', 'blitzer', 'alpr', 'webcam', 'wind', 'resource', 'fahrradparken'], orte: ['orte'], trees: ['trees'], roofs: ['roofs'], netz: ['netz-region', 'netz-stadt', 'netz-stadt-tram'] });
+    expect(GROUPS).toEqual({ points: ['cctv', 'blitzer', 'alpr', 'webcam', 'wind', 'resource', 'fahrradparken'], orte: ['orte'], brunnel: ['brunnel'], trees: ['trees'], roofs: ['roofs'], netz: ['netz-region', 'netz-stadt', 'netz-stadt-tram'] });
   });
 });
 
@@ -288,7 +288,7 @@ describe('publish', () => {
   const write = (dir: string, name: string, part: object) => writeFileSync(join(dir, name), JSON.stringify(part));
   const parts = () => {
     const dir = mkdtempSync(join(tmpdir(), 'osm-parts-'));
-    write(dir, 'nodes.json', { groups: ['points', 'trees', 'netz'], dataAt: t0 - 3600e3, files: { cctv: 'cctv-2026-12-02.pmtiles', trees: 'trees-2026-12-02.pmtiles' }, sets: { cctv: { bytes: 5, features: 2 }, trees: { bytes: 7, features: 3 } }, heatCells: { cctv: 4 } });
+    write(dir, 'nodes.json', { groups: ['points', 'trees', 'netz', 'brunnel'], dataAt: t0 - 3600e3, files: { cctv: 'cctv-2026-12-02.pmtiles', trees: 'trees-2026-12-02.pmtiles' }, sets: { cctv: { bytes: 5, features: 2 }, trees: { bytes: 7, features: 3 } }, heatCells: { cctv: 4 } });
     write(dir, 'roofs.json', { groups: ['roofs'], dataAt: t0 - 7200e3, files: { roofs: 'roofs-2026-12-02.pmtiles' }, sets: { roofs: { bytes: 9, features: 1 } } });
     write(dir, 'orte.json', { groups: ['orte'], dataAt: t0 - 5400e3, files: { orte: 'orte-2026-12-02.pmtiles' }, sets: { orte: { bytes: 11, features: 6 } } });
     return dir;
@@ -414,5 +414,120 @@ describe('orte', () => {
     // a dense city centre has far more places than a tile may hold by default: nothing may be dropped
     expect(THEMES.orte.tippecanoe).toEqual(expect.arrayContaining(['--no-tile-size-limit', '--no-feature-limit']));
     expect(THEMES.orte.tippecanoe).not.toContain('--drop-densest-as-needed');
+  });
+});
+
+
+describe('brunnel (bridges and steps)', () => {
+  const line = [[13.1, 52.1], [13.1, 52.1], [13.1000004, 52.1000004], [13.2, 52.2]];
+
+  it('is one file of three layers, z14, in its own group of the node job', () => {
+    expect(THEMES.bridge_lines).toMatchObject({ file: 'brunnel', layer: 'bridge_lines', group: 'brunnel', geometry: 'line', zoom: [14, 14] });
+    expect(THEMES.bridge_areas).toMatchObject({ file: 'brunnel', layer: 'bridge_areas', group: 'brunnel', geometry: 'polygon', zoom: [14, 14], attributes: 'type,id' });
+    expect(THEMES.steps).toMatchObject({ file: 'brunnel', layer: 'steps', group: 'brunnel', geometry: 'line', zoom: [14, 14] });
+    expect(THEMES.steps.filter).toEqual(['w/highway=steps']);
+    expect(THEMES.bridge_areas.filter).toEqual(['w/man_made=bridge', 'r/man_made=bridge']);
+    expect(THEMES.bridge_lines.tippecanoe).toEqual(expect.arrayContaining(['-r1', '--no-feature-limit', '--no-tile-size-limit']));
+  });
+
+  it('bridge ways: only bridges with a hint', () => {
+    expect(isBridgeLine({ bridge: 'yes', 'bridge:structure': 'arch' })).toBe(true);
+    expect(isBridgeLine({ bridge: 'viaduct', 'seamark:bridge:clearance_height': '5' })).toBe(true);
+    expect(isBridgeLine({ bridge: 'yes' })).toBe(false);
+    expect(isBridgeLine({ bridge: 'no', 'bridge:structure': 'arch' })).toBe(false);
+    expect(isBridgeLine({ 'bridge:structure': 'arch' })).toBe(false);
+  });
+
+  it('bridge line record: structure, clearances in metres, layer, kind; empty values left out', () => {
+    const rec = bridgeLineRecord({ bridge: 'yes', 'bridge:structure': ' Suspension ', 'seamark:bridge:clearance_height': '4,5 m', 'seamark:bridge:clearance_height_closed': '1.25', layer: '1', highway: 'primary' }, line);
+    expect(bridgeLineFeature(rec!)).toEqual({
+      type: 'Feature',
+      geometry: { type: 'LineString', coordinates: [[13.1, 52.1], [13.2, 52.2]] },
+      properties: { structure: 'suspension', clearance: 4.5, clearance_closed: 1.25, layer: 1, kind: 'primary' },
+    });
+    expect(bridgeLineFeature(bridgeLineRecord({ bridge: 'yes', 'bridge:structure': 'beam', railway: 'rail' }, line)!).properties).toEqual({ structure: 'beam', kind: 'rail' });
+  });
+
+  it('bridge line record: bridge=no, junk values and short lines give nothing; junk is not kept', () => {
+    expect(bridgeLineRecord({ bridge: 'no', 'bridge:structure': 'beam' }, line)).toBeNull();
+    expect(bridgeLineRecord({ bridge: 'yes', 'seamark:bridge:clearance_height': '500' }, line)).toBeNull();
+    expect(bridgeLineRecord({ bridge: 'yes', 'bridge:structure': 'beam' }, [[1, 2], [1, 2]])).toBeNull();
+    expect(bridgeLineFeature(bridgeLineRecord({ bridge: 'yes', 'bridge:structure': 'beam', layer: 'x', highway: 'a'.repeat(30) }, line)!).properties).toEqual({ structure: 'beam' });
+    expect(bridgeLineFeature(bridgeLineRecord({ bridge: 'yes', 'bridge:structure': 'beam', layer: '0' }, line)!).properties).toEqual({ structure: 'beam', layer: 0 });
+  });
+
+  it('keeps the direction and order of a line, with 6 decimals', () => {
+    const rec = bridgeLineRecord({ bridge: 'yes', 'bridge:structure': 'beam' }, [[13.1234567, 52.7654321], [13.3, 52.5], [13.2, 52.9]]);
+    expect(rec![0]).toEqual([[13.123457, 52.765432], [13.3, 52.5], [13.2, 52.9]]);
+  });
+
+  it('bridge areas: every outline is kept, tags optional', () => {
+    const ring = [[13.1, 52.1], [13.2, 52.1], [13.2, 52.2], [13.1, 52.1]];
+    const bare = bridgeArea({ type: 'Feature', properties: { man_made: 'bridge', '@type': 'way', '@id': '7' }, geometry: { type: 'Polygon', coordinates: [ring] } });
+    expect(bare).toEqual({ type: 'Feature', geometry: { type: 'MultiPolygon', coordinates: [[ring]] }, properties: { osm: 'w', id: 7 } });
+    const full = bridgeArea({
+      type: 'Feature',
+      properties: { man_made: 'bridge', height: '12,5', 'bridge:structure': 'Arch', 'bridge:support': 'Pier', layer: '2', '@type': 'relation', '@id': '9' },
+      geometry: { type: 'MultiPolygon', coordinates: [[ring], [ring]] },
+    });
+    expect(full!.properties).toEqual({ height: 12.5, structure: 'arch', support: 'pier', layer: 2, osm: 'r', id: 9 });
+    expect(full!.geometry.coordinates).toHaveLength(2);
+  });
+
+  it('bridge areas: other things and collapsed rings are dropped', () => {
+    const g = { type: 'Polygon', coordinates: [[[1, 2], [1.000001, 2], [1, 2.0000001], [1, 2]]] };
+    expect(bridgeArea({ type: 'Feature', properties: { man_made: 'bridge', '@type': 'way', '@id': '1' }, geometry: g })).toBeNull();
+    expect(bridgeArea({ type: 'Feature', properties: { building: 'yes' }, geometry: { type: 'Polygon', coordinates: [[[1, 2], [2, 2], [2, 3], [1, 2]]] } })).toBeNull();
+  });
+
+  it('steps: only tagged ones', () => {
+    expect(isStepsLine({ highway: 'steps' })).toBe(false);
+    expect(isStepsLine({ highway: 'steps', name: 'x', layer: '1' })).toBe(false);
+    expect(isStepsLine({ highway: 'steps', step_count: '5' })).toBe(true);
+    expect(isStepsLine({ highway: 'steps', 'handrail:left': 'yes' })).toBe(true);
+    expect(isStepsLine({ highway: 'steps', 'ramp:stroller': 'yes' })).toBe(true);
+    expect(isStepsLine({ highway: 'footway', step_count: '5' })).toBe(false);
+    expect(stepsRecord({ highway: 'steps' }, line)).toBeNull();
+    expect(stepsRecord({ highway: 'steps', step_count: 'many', ramp: 'no', handrail: 'maybe' }, line)).toBeNull();
+  });
+
+  it('incline: up/down, signed percentages and degrees, nothing else', () => {
+    expect(['up', 'down', ' UP ', '10%', '+12 %', '-8', '-12°', '3,5%', '0', '0%', 'yes', '', '10 m', undefined].map(inclineOf))
+      .toEqual(['up', 'down', 'up', 'up', 'up', 'down', 'down', 'up', '', '', '', '', '', '']);
+  });
+
+  it('handrail: sides first, then the plain tag, then explicit no', () => {
+    expect(handrailOf({ 'handrail:left': 'yes', 'handrail:right': 'yes' })).toBe('both');
+    expect(handrailOf({ 'handrail:left': 'yes', handrail: 'no' })).toBe('left');
+    expect(handrailOf({ 'handrail:right': 'yes' })).toBe('right');
+    expect(handrailOf({ 'handrail:center': 'yes' })).toBe('center');
+    expect(handrailOf({ 'handrail:left': 'yes', 'handrail:center': 'yes' })).toBe('left');
+    expect(handrailOf({ handrail: 'Both' })).toBe('both');
+    expect(handrailOf({ handrail: 'yes' })).toBe('yes');
+    expect(handrailOf({ handrail: 'no' })).toBe('no');
+    expect(handrailOf({ handrail: 'yes', 'handrail:left': 'no' })).toBe('yes');
+    expect(handrailOf({ 'handrail:left': 'no', 'handrail:right': 'no' })).toBe('no');
+    expect(handrailOf({ handrail: 'maybe' })).toBe('');
+    expect(handrailOf({})).toBe('');
+  });
+
+  it('steps record: step_count 1..1000, incline, handrail, ramp, layer; order untouched', () => {
+    const rec = stepsRecord({ highway: 'steps', step_count: '17', incline: 'down', handrail: 'yes', 'ramp:bicycle': 'yes', layer: '-1' }, [[13.3, 52.3], [13.2, 52.2], [13.1, 52.1]]);
+    expect(stepsFeature(rec!)).toEqual({
+      type: 'Feature',
+      geometry: { type: 'LineString', coordinates: [[13.3, 52.3], [13.2, 52.2], [13.1, 52.1]] },
+      properties: { step_count: 17, incline: 'down', handrail: 'yes', ramp: 1, layer: -1 },
+    });
+    expect(stepsFeature(stepsRecord({ highway: 'steps', step_count: '0', incline: 'up' }, line)!).properties).toEqual({ incline: 'up' });
+    expect(stepsFeature(stepsRecord({ highway: 'steps', step_count: '1001', ramp: 'yes' }, line)!).properties).toEqual({ ramp: 1 });
+    expect(stepsFeature(stepsRecord({ highway: 'steps', step_count: '1000' }, line)!).properties).toEqual({ step_count: 1000 });
+    expect(stepsFeature(stepsRecord({ highway: 'steps', ramp: 'no', step_count: '3' }, line)!).properties).toEqual({ step_count: 3 });
+  });
+
+  it('tree line output is unchanged by the generalised line feature', () => {
+    const rec = treeLineRecord({ natural: 'tree_row', species: 'Tilia', height: '8' }, [[8, 50], [8.001, 50]]);
+    expect(lineFeature(rec!)).toEqual(lineFeatureOf(['kind', 'species', 'height', 'leaf_type', 'leaf_cycle'], ['kind'])(rec!));
+    expect(lineFeature(rec!).properties).toEqual({ kind: 'row', species: 'Tilia', height: 8 });
+    expect(lineFeature(treeLineRecord({ barrier: 'hedge' }, [[8, 50], [8.001, 50]])!).properties).toEqual({ kind: 'hedge' });
   });
 });

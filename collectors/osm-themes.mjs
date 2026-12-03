@@ -5,7 +5,7 @@
 //   file      name of the world PMTiles it goes into (<file>-<date>.pmtiles in the bucket); several sources may share a file
 //             (trees: layers `trees` and `tree_lines`)
 //   layer     layer name inside the file
-//   group     which job builds it (osm-planet.yml): points + trees + netz = the node job, roofs = the roofs job (its filter takes so
+//   group     which job builds it (osm-planet.yml): points + trees + netz + brunnel = the node job, roofs = the roofs job (its filter takes so
 //             much disk that it has a runner of its own)
 //   geometry  'point' (OSM nodes, streamed once), 'line' (ways: node refs from the stream, positions fetched in a second pass)
 //             or 'polygon' (buildings etc.: osmium export builds the areas)
@@ -236,15 +236,43 @@ export function treeLineRecord(tags, coords) {
   return [line, kind, kind === 'row' ? tags.species ?? '' : '', metres(tags.height, kind === 'row' ? 150 : 30, 1), oneOf(tags.leaf_type, LEAF_TYPES), oneOf(tags.leaf_cycle, LEAF_CYCLES)];
 }
 
-/** a line record as GeoJSON LineString feature (empty values left out; `kind` is always there) */
-export function lineFeature(rec) {
+/**
+ * A function that makes a GeoJSON LineString feature from a line record [coords, ...values] of the given property names (empty values
+ * '' left out; the names in `always` are kept even when empty). Each line source brings its own fields, tree lines and brunnel alike.
+ */
+export const lineFeatureOf = (fields, always = []) => (rec) => {
   const props = {};
-  LINE_FIELDS.forEach((f, i) => {
+  fields.forEach((f, i) => {
     const v = rec[i + 1];
-    if (f === 'kind' || v !== '') props[f] = v;
+    if (always.includes(f) || v !== '') props[f] = v;
   });
   return { type: 'Feature', geometry: { type: 'LineString', coordinates: rec[0] }, properties: props };
-}
+};
+
+/** a tree_lines record as GeoJSON LineString feature (empty values left out; `kind` is always there) */
+export const lineFeature = lineFeatureOf(LINE_FIELDS, ['kind']);
+
+/** coordinates of a polygon ring: ≤ 6 decimals, identical consecutive points dropped; null when fewer than 4 points remain */
+const roundRing = (r) => {
+  const out = [];
+  for (const [x, y] of r) {
+    const p = [r6(x), r6(y)];
+    const last = out[out.length - 1];
+    if (!last || last[0] !== p[0] || last[1] !== p[1]) out.push(p);
+  }
+  return out.length >= 4 ? out : null;
+};
+
+/** the polygons of a Polygon/MultiPolygon geometry as [outer, ...holes][] with rounded rings (rings that collapse are dropped; a polygon without outer ring too) */
+const roundPolygons = (g) => {
+  const polys = [];
+  for (const poly of g.type === 'Polygon' ? [g.coordinates] : g.coordinates) {
+    const outer = roundRing(poly[0]);
+    if (!outer) continue;
+    polys.push([outer, ...poly.slice(1).map(roundRing).filter(Boolean)]);
+  }
+  return polys;
+};
 
 // --- roofs ---------------------------------------------------------------------------------------------------------------
 
@@ -276,21 +304,7 @@ export function roofFeature(f) {
   }
   const g = f.geometry;
   if (!g || (g.type !== 'Polygon' && g.type !== 'MultiPolygon')) return null;
-  const ring = (r) => {
-    const out = [];
-    for (const [x, y] of r) {
-      const p = [r6(x), r6(y)];
-      const last = out[out.length - 1];
-      if (!last || last[0] !== p[0] || last[1] !== p[1]) out.push(p);
-    }
-    return out.length >= 4 ? out : null;
-  };
-  const polys = [];
-  for (const poly of g.type === 'Polygon' ? [g.coordinates] : g.coordinates) {
-    const outer = ring(poly[0]);
-    if (!outer) continue;
-    polys.push([outer, ...poly.slice(1).map(ring).filter(Boolean)]);
-  }
+  const polys = roundPolygons(g);
   if (!polys.length) return null;
   return { type: 'Feature', geometry: { type: 'MultiPolygon', coordinates: polys }, properties: props };
 }
@@ -495,6 +509,116 @@ export function orteFilter(prefix) {
   return [...byKey].map(([k, vs]) => (vs.has('*') ? `${prefix}/${k}` : `${prefix}/${k}=${[...vs].join(',')}`));
 }
 
+// --- bridges and steps (file brunnel) ----------------------------------------------------------------------------------------
+
+/** the app's base tiles (OpenMapTiles) know bridges, tunnels, layers and steps but no OSM ids and none of the tags below: this file adds them, matched by geometry */
+
+/** `layer=*` as an integer (−99..99), '' when not one */
+const layerOf = (v) => (/^\s*[-+]?\d{1,2}\s*$/.test(v ?? '') ? parseInt(v, 10) : '');
+/** a lower-case token of at most 24 characters (bridge:structure, bridge:support …), '' when missing or longer */
+const token = (v) => short((v ?? '').toLowerCase(), 24);
+/** a bridge way is a record when it is a bridge and says how it is built or how high its clearance is */
+const BRIDGE_HINTS = ['bridge:structure', 'seamark:bridge:clearance_height', 'seamark:bridge:clearance_height_closed'];
+const isBridge = (t) => t.bridge !== undefined && t.bridge !== '' && t.bridge !== 'no';
+export const isBridgeLine = (t) => isBridge(t) && BRIDGE_HINTS.some((k) => t[k] !== undefined && t[k] !== '');
+
+/** coordinates as ≤ 6 decimals, identical consecutive points dropped, order and direction kept, nothing simplified; null with fewer than 2 points */
+const keepLine = (coords) => {
+  const pts = [];
+  for (const [x, y] of coords) {
+    const p = [r6(x), r6(y)];
+    const last = pts[pts.length - 1];
+    if (!last || last[0] !== p[0] || last[1] !== p[1]) pts.push(p);
+  }
+  return pts.length >= 2 ? pts : null;
+};
+
+/** property names of a bridge_lines feature (after the geometry) */
+export const BRIDGE_LINE_FIELDS = ['structure', 'clearance', 'clearance_closed', 'layer', 'kind'];
+export const bridgeLineFeature = lineFeatureOf(BRIDGE_LINE_FIELDS);
+
+/**
+ * Line record of a bridge way: [coords, structure, clearance m, clearance (closed) m, layer, kind (highway/railway value)], or null (no
+ * bridge, bridge=no, none of the hints, or nothing usable in them). Only the hints count: `layer` and `kind` alone are in the base tiles.
+ */
+export function bridgeLineRecord(t, coords) {
+  if (!isBridgeLine(t)) return null;
+  const structure = token(t['bridge:structure']);
+  const clearance = metres(t['seamark:bridge:clearance_height'], 100, 2);
+  const closed = metres(t['seamark:bridge:clearance_height_closed'], 100, 2);
+  if (!structure && !clearance && !closed) return null;
+  const line = keepLine(coords);
+  return line && [line, structure, clearance, closed, layerOf(t.layer), token(t.highway ?? t.railway)];
+}
+
+/** property names of a bridge_areas feature */
+export const BRIDGE_AREA_FIELDS = ['height', 'structure', 'support', 'layer', 'osm', 'id'];
+
+/** a man_made=bridge outline (`osmium export -a type,id`, way or multipolygon relation) as MultiPolygon feature; every outline is kept, the tags are optional */
+export function bridgeArea(f) {
+  const t = f.properties ?? {}, g = f.geometry;
+  if (t.man_made !== 'bridge' || (g?.type !== 'Polygon' && g?.type !== 'MultiPolygon')) return null;
+  const polys = roundPolygons(g);
+  if (!polys.length) return null;
+  const values = [metres(t.height, 300, 1), token(t['bridge:structure']), token(t['bridge:support']), layerOf(t.layer), t['@type'] === 'relation' ? 'r' : 'w', Number(t['@id'])];
+  const props = {};
+  BRIDGE_AREA_FIELDS.forEach((k, i) => {
+    if (values[i] !== '' && !Number.isNaN(values[i])) props[k] = values[i];
+  });
+  return { type: 'Feature', geometry: { type: 'MultiPolygon', coordinates: polys }, properties: props };
+}
+
+/** tags that make steps worth a record (the base tiles have the untagged ones) */
+export const STEPS_HINTS = ['step_count', 'incline', 'handrail', 'handrail:left', 'handrail:right', 'handrail:center', 'ramp:bicycle', 'ramp:stroller', 'ramp:wheelchair', 'ramp'];
+export const isStepsLine = (t) => t.highway === 'steps' && STEPS_HINTS.some((k) => t[k] !== undefined && t[k] !== '');
+
+/** `incline=*` as 'up' | 'down' (the direction of the way): up/down, a positive/negative percentage or angle ("10%", "-12°", "8"); '' for anything else (0, "yes", text) */
+export function inclineOf(v) {
+  const x = (v ?? '').trim().toLowerCase();
+  if (x === 'up' || x === 'down') return x;
+  const m = /^([+-]?\d+(?:[.,]\d+)?)\s*(?:%|°|deg)?$/.exec(x);
+  const n = m ? parseFloat(m[1].replace(',', '.')) : 0;
+  return n > 0 ? 'up' : n < 0 ? 'down' : '';
+}
+
+/**
+ * Handrail of steps as 'both' | 'left' | 'right' | 'center' | 'yes' | 'no' | '' (unknown). The sides rule: `handrail:left/right/center=yes`
+ * (left and right together = both; with only a centre rail 'center'), else `handrail` itself when it is one of those words, else 'no'
+ * when only sides are tagged and all say no. Left/right are as seen walking in the direction of the way.
+ */
+export function handrailOf(t) {
+  const yes = (k) => t[k]?.trim().toLowerCase() === 'yes';
+  const L = yes('handrail:left'), R = yes('handrail:right'), C = yes('handrail:center');
+  if (L && R) return 'both';
+  if (L) return 'left';
+  if (R) return 'right';
+  if (C) return 'center';
+  const h = oneOf(t.handrail, ['both', 'left', 'right', 'center', 'yes', 'no']);
+  if (h) return h;
+  return ['handrail:left', 'handrail:right', 'handrail:center'].some((k) => t[k]?.trim().toLowerCase() === 'no') ? 'no' : '';
+}
+
+/** property names of a steps feature (after the geometry) */
+export const STEPS_FIELDS = ['step_count', 'incline', 'handrail', 'ramp', 'layer'];
+
+export const stepsFeature = lineFeatureOf(STEPS_FIELDS);
+
+/**
+ * Line record of tagged steps: [coords, step_count 1..1000, incline up|down, handrail, ramp 1, layer], or null (not steps, none of the
+ * hints usable). Coordinates ≤ 6 decimals, order and direction untouched (`incline` refers to it), not simplified.
+ */
+export function stepsRecord(t, coords) {
+  if (!isStepsLine(t)) return null;
+  const n = /^\s*\d{1,4}\s*$/.test(t.step_count ?? '') ? parseInt(t.step_count, 10) : 0;
+  const count = n >= 1 && n <= 1000 ? n : '';
+  const incline = inclineOf(t.incline);
+  const handrail = handrailOf(t);
+  const ramp = ['ramp', 'ramp:bicycle', 'ramp:stroller', 'ramp:wheelchair'].some((k) => t[k]?.trim().toLowerCase() === 'yes') ? 1 : '';
+  if (count === '' && !incline && !handrail && !ramp) return null;
+  const line = keepLine(coords);
+  return line && [line, count, incline, handrail, ramp, layerOf(t.layer)];
+}
+
 // --- the registry --------------------------------------------------------------------------------------------------------
 
 /** refines the kind of speed cameras by their enforcement relations (relations come after all nodes in the stream) */
@@ -515,6 +639,8 @@ const RESOURCE_INDUSTRIAL = ['mine', 'oil', 'gas', 'refinery'];
  * (a grid of 6 x 6 cells per tile); outlines are neither clipped nor reduced
  */
 const PARKING_RES = { zoom: [10, 14], tippecanoe: [...POINT_RES.tippecanoe, '--no-clipping', '--no-tiny-polygon-reduction'], clusters: { cells: 6, keys: parkingKeys } };
+
+const BRUNNEL_TIPPECANOE = ['-r1', '-b', '0', '--no-tile-size-limit', '--no-feature-limit', '--no-line-simplification', '--no-tiny-polygon-reduction'];
 
 /** the themes (see the head of the file); the key is the source id = name of its intermediate <id>.geojsonl */
 export const THEMES = {
@@ -540,6 +666,11 @@ export const THEMES = {
   trees: { ...POINT_RES, zoom: [15, 15], file: 'trees', layer: 'trees', group: 'trees', filter: ['n/natural=tree'], match: (t) => t.natural === 'tree', record: treeRecord, fields: ['species', 'height', 'circumference', 'leaf_type', 'leaf_cycle'] },
   // second layer of trees.pmtiles: rows of trees and hedges as lines
   tree_lines: { geometry: 'line', zoom: [15, 15], file: 'trees', layer: 'tree_lines', group: 'trees', filter: ['w/natural=tree_row', 'w/barrier=hedge'], match: (t) => t.natural === 'tree_row' || t.barrier === 'hedge', lineRecord: treeLineRecord, lineFeature, tippecanoe: ['--drop-densest-as-needed', '-M', '1000000', '-O', '250000', '-r1', '-b', '0'] },
+  // bridges and steps for the 3D view, z14 only (the map overzooms it), three layers of brunnel.pmtiles. Geometry and direction stay as mapped, nothing is dropped
+  // (-r1, no limits); the app matches the features to its base tiles by geometry
+  bridge_lines: { geometry: 'line', zoom: [14, 14], file: 'brunnel', layer: 'bridge_lines', group: 'brunnel', filter: BRIDGE_HINTS.map((k) => `w/${k}`), match: isBridgeLine, lineRecord: bridgeLineRecord, lineFeature: bridgeLineFeature, tippecanoe: BRUNNEL_TIPPECANOE },
+  bridge_areas: { geometry: 'polygon', zoom: [14, 14], file: 'brunnel', layer: 'bridge_areas', group: 'brunnel', filter: ['w/man_made=bridge', 'r/man_made=bridge'], attributes: 'type,id', polygonFeature: bridgeArea, tippecanoe: BRUNNEL_TIPPECANOE },
+  steps: { geometry: 'line', zoom: [14, 14], file: 'brunnel', layer: 'steps', group: 'brunnel', filter: ['w/highway=steps'], match: isStepsLine, lineRecord: stepsRecord, lineFeature: stepsFeature, tippecanoe: BRUNNEL_TIPPECANOE },
   // roof shapes (buildings and building parts with a roof tag), z15 only; whole buildings, each in exactly ONE tile (no clipping: the app lays the roof planes over the bounding rectangle of the outline)
   roofs: {
     geometry: 'polygon', zoom: [15, 15], file: 'roofs', layer: 'roofs', group: 'roofs',
