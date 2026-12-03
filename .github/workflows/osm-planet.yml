@@ -1,10 +1,11 @@
 name: OSM planet
 
-# OSM-Daten (Kameras/CCTV, Blitzer, ALPR, Webcams, Windräder, Ressourcen, Fahrradparkplätze, Orte, Bäume, Dächer, Netzpläne) als PMTiles, eine Datei je Thema weltweit
+# OSM-Daten (Kameras/CCTV, Blitzer, ALPR, Webcams, Windräder, Ressourcen, Fahrradparkplätze, Orte, Brücken und Treppen, Bäume, Dächer, Netzpläne) als PMTiles, eine Datei je Thema weltweit
 # (collectors/osm-tiles.mjs, Themen-Registry collectors/osm-themes.mjs). Läuft einmal im Monat (1. um 03:17 UTC) und auf Anforderung.
 #   build    drei Jobs parallel, je eigene Platte (der Planet ist ~90 GB, der Runner hat nach dem Aufräumen ~110 GB):
-#              nodes = Gruppen points + trees + netz (Punkte und Linien-Relationen in einem gestreamten Durchgang, je ein weiterer
-#                      für die Knoten der Baumreihen/Hecken und der Haltepunkte, dazu die Flächen der Fahrradparkplätze)
+#              nodes = Gruppen points + trees + netz + brunnel (Punkte und Linien-Relationen in einem gestreamten Durchgang, je ein weiterer
+#                      für die Knoten der Baumreihen/Hecken, der Brücken- und Treppenwege und der Haltepunkte, dazu die Flächen der
+#                      Fahrradparkplätze und die Brückenumrisse; brunnel = kleine Zusatz-Tags zu Brücken und Treppen, nur Zoom 14)
 #              roofs = Gruppe roofs (osmium braucht die Datei auf der Platte, zwei Durchgänge)
 #              orte  = Gruppe orte: Läden, Lokale, Apotheken … (Knoten gestreamt, Wege und Flächen über osmium export wie bei roofs; rund 20 Mio.
 #                      Orte, ~1-1,6 GB, deshalb ein eigener Job: der Polygon-Durchgang braucht die Platte für sich)
@@ -57,7 +58,7 @@ jobs:
       matrix:
         include:
           - name: nodes
-            groups: points,trees,netz
+            groups: points,trees,netz,brunnel
           - name: roofs
             groups: roofs
           - name: orte
