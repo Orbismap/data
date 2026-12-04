@@ -1,18 +1,21 @@
 name: OSM planet
 
-# OSM-Daten (Kameras/CCTV, Blitzer, ALPR, Webcams, Windräder, Ressourcen, Fahrradparkplätze, Orte, Brücken und Treppen, Bäume, Dächer, Netzpläne) als PMTiles, eine Datei je Thema weltweit
+# OSM-Daten (Kameras/CCTV, Blitzer, ALPR, Webcams, Windräder, Ressourcen, Fahrradparkplätze, Orte, Brücken und Treppen, Bäume, Dächer, Netzpläne, Innenpläne) als PMTiles, eine Datei je Thema weltweit
 # (collectors/osm-tiles.mjs, Themen-Registry collectors/osm-themes.mjs). Läuft einmal im Monat (1. um 03:17 UTC) und auf Anforderung.
-#   build    drei Jobs parallel, je eigene Platte (der Planet ist ~90 GB, der Runner hat nach dem Aufräumen ~110 GB):
+#   build    vier Jobs parallel, je eigene Platte (der Planet ist ~90 GB, der Runner hat nach dem Aufräumen ~110 GB):
 #              nodes = Gruppen points + trees + netz + brunnel (Punkte und Linien-Relationen in einem gestreamten Durchgang, je ein weiterer
 #                      für die Knoten der Baumreihen/Hecken, der Brücken- und Treppenwege und der Haltepunkte, dazu die Flächen der
 #                      Fahrradparkplätze und die Brückenumrisse; brunnel = kleine Zusatz-Tags zu Brücken und Treppen, nur Zoom 14)
 #              roofs = Gruppe roofs (osmium braucht die Datei auf der Platte, zwei Durchgänge)
 #              orte  = Gruppe orte: Läden, Lokale, Apotheken … (Knoten gestreamt, Wege und Flächen über osmium export wie bei roofs; rund 20 Mio.
 #                      Orte, ~1-1,6 GB, deshalb ein eigener Job: der Polygon-Durchgang braucht die Platte für sich)
-#            Jeder Job lädt den Planeten (planet-latest.osm.pbf) vom ersten Mirror, der geht (gwdg ~145 MB/s, dann planet.openstreetmap.org,
+#              indoor = Gruppe indoor: Innenpläne mit den Gebäuden darum, vorerst nur Europa (Geofabrik europe-latest statt des Planeten).
+#                      Optional: scheitert der Job, läuft `publish` trotzdem und lässt die bisherige indoor-Datei stehen
+#            Jeder andere Job lädt den Planeten (planet-latest.osm.pbf) vom ersten Mirror, der geht (gwdg ~145 MB/s, dann planet.openstreetmap.org,
 #            dann fau), filtert, löscht den Planeten nach dem letzten Durchgang, baut mit tippecanoe die Welt-Dateien (<thema>-<datum>.pmtiles)
 #            und lädt sie nach orbis-osm (neue Namen: nichts Laufendes wird überschrieben). meta.json wird dabei NICHT angefasst.
-#            `publish` verlangt einen Teil je Gruppe der Registry: scheitert EIN Job (auch `orte`), bleibt der ganze Stand der App einen Monat alt.
+#            `publish` verlangt einen Teil je Gruppe der Registry (außer indoor): scheitert EIN Job (auch `orte`), bleibt der ganze Stand der App
+#            einen Monat alt.
 #   publish  nur wenn alle Jobs durch sind: führt deren Teil-Dateien zu meta.json zusammen (der Verweis, den die App liest), lädt sie als
 #            letztes hoch und löscht abgelöste Versionen, deren CDN-Cachezeit (24 h) vorbei ist (die gerade abgelösten: osm-cleanup.yml). Scheitert ein Job, bleibt meta.json
 #            und damit der Stand der App unverändert (die neuen Dateien liegen dann ungenutzt im Bucket, der nächste Lauf ersetzt sie).
@@ -53,6 +56,7 @@ jobs:
     name: build ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    continue-on-error: ${{ matrix.optional == true }}
     strategy:
       fail-fast: false
       matrix:
@@ -63,6 +67,10 @@ jobs:
             groups: roofs
           - name: orte
             groups: orte
+          - name: indoor
+            groups: indoor
+            url: https://download.geofabrik.de/europe-latest.osm.pbf
+            optional: true
     steps:
       # fail before the hours of work, not after (a dry run needs no credentials)
       - name: R2 credentials
@@ -85,9 +93,11 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h / | tail -1
       - name: Build (download, filter, tippecanoe)
+        # below the job limit: a step that runs out of time fails (and an optional job then does not stop `publish`)
+        timeout-minutes: 340
         run: |
           mkdir -p parts
-          node collectors/osm-tiles.mjs build --groups "${{ matrix.groups }}" --out work --part "parts/${{ matrix.name }}.json"
+          node collectors/osm-tiles.mjs build --groups "${{ matrix.groups }}" ${{ matrix.url && format('--url {0}', matrix.url) || '' }} --out work --part "parts/${{ matrix.name }}.json"
           ls -laR work/dist
       - name: Summary
         if: always()

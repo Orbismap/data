@@ -78,7 +78,7 @@ describe('tree_lines layer', () => {
 describe('registry', () => {
   it('keeps the files, layers and fields the client reads', () => {
     expect(SETS).toEqual(['cctv', 'blitzer', 'alpr', 'webcam', 'wind', 'resource', 'fahrradparken', 'orte', 'trees']);
-    expect(FILES).toEqual([...SETS, 'brunnel', 'roofs', 'netz-region', 'netz-stadt', 'netz-stadt-tram']);
+    expect(FILES).toEqual([...SETS, 'brunnel', 'roofs', 'indoor', 'netz-region', 'netz-stadt', 'netz-stadt-tram']);
     expect(THEMES['netz_stadt-tram_stations']).toMatchObject({ file: 'netz-stadt-tram', layer: 'stations' });
     expect(FIELDS.cctv).toEqual(['dir', 'surveillance', 'ctype', 'mount', 'guard', 'operator', 'id']);
     expect(FIELDS.blitzer).toEqual(['dir', 'kind', 'speed', 'operator', 'ref', 'id']);
@@ -100,7 +100,7 @@ describe('registry', () => {
   it('roofs and trees are z15 only, orte z14 only, the groups are the units of the jobs', () => {
     expect(THEMES.roofs.zoom).toEqual([15, 15]);
     expect(THEMES.orte.zoom).toEqual([14, 14]);
-    expect(GROUPS).toEqual({ points: ['cctv', 'blitzer', 'alpr', 'webcam', 'wind', 'resource', 'fahrradparken'], orte: ['orte'], brunnel: ['brunnel'], trees: ['trees'], roofs: ['roofs'], netz: ['netz-region', 'netz-stadt', 'netz-stadt-tram'] });
+    expect(GROUPS).toEqual({ points: ['cctv', 'blitzer', 'alpr', 'webcam', 'wind', 'resource', 'fahrradparken'], orte: ['orte'], brunnel: ['brunnel'], trees: ['trees'], roofs: ['roofs'], indoor: ['indoor'], netz: ['netz-region', 'netz-stadt', 'netz-stadt-tram'] });
   });
 });
 
@@ -316,6 +316,29 @@ describe('publish', () => {
     const dir = parts();
     rmSync(join(dir, 'orte.json'));
     expect(() => publish(dir, mkdtempSync(join(tmpdir(), 'osm-dist-')), { now: t0 })).toThrow(/orte/);
+  });
+
+  it('the optional indoor file stays as it is live when its job delivered nothing', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'osm-keep-'));
+    const prev = join(dir, 'prev.json'), manifest = join(dir, 'manifest.json');
+    const entry = { updated: 'then', bytes: 13, source: 's', license: 'l' };
+    writeFileSync(prev, JSON.stringify({ files: { indoor: 'indoor-2026-11-01.pmtiles' }, sets: { indoor: { bytes: 13, features: 8 } } }));
+    writeFileSync(manifest, JSON.stringify({ 'indoor-2026-11-01.pmtiles': entry }));
+    const meta = publish(parts(), join(dir, 'dist'), { prev, manifest, now: t0 });
+    expect(meta.files.indoor).toBe('indoor-2026-11-01.pmtiles');
+    expect(meta.sets.indoor).toEqual({ bytes: 13, features: 8 });
+    expect(meta.retired).toEqual([]);
+    expect(JSON.parse(readFileSync(manifest, 'utf8'))['indoor-2026-11-01.pmtiles']).toEqual(entry);
+  });
+
+  it('a new indoor file replaces the live one', () => {
+    const dir = parts();
+    write(dir, 'indoor.json', { groups: ['indoor'], files: { indoor: 'indoor-2026-12-02.pmtiles' }, sets: { indoor: { bytes: 15, features: 9 } } });
+    const prev = join(mkdtempSync(join(tmpdir(), 'osm-prev-')), 'meta.json');
+    writeFileSync(prev, JSON.stringify({ files: { indoor: 'indoor-2026-11-01.pmtiles' }, sets: { indoor: { bytes: 13, features: 8 } } }));
+    const meta = publish(dir, mkdtempSync(join(tmpdir(), 'osm-dist-')), { prev, now: t0 });
+    expect(meta.files.indoor).toBe('indoor-2026-12-02.pmtiles');
+    expect(meta.retired.map((r: { file: string }) => r.file)).toEqual(['indoor-2026-11-01.pmtiles']);
   });
 
   it('the superseded versions are retired, deleted after the cache time', () => {

@@ -6,9 +6,11 @@
 //             (trees: layers `trees` and `tree_lines`)
 //   layer     layer name inside the file
 //   group     which job builds it (osm-planet.yml): points + trees + netz + brunnel = the node job, roofs = the roofs job (its filter takes so
-//             much disk that it has a runner of its own)
-//   geometry  'point' (OSM nodes, streamed once), 'line' (ways: node refs from the stream, positions fetched in a second pass)
-//             or 'polygon' (buildings etc.: osmium export builds the areas)
+//             much disk that it has a runner of its own), indoor = the indoor job (a Europe extract instead of the planet)
+//   geometry  'point' (OSM nodes, streamed once), 'line' (ways: node refs from the stream, positions fetched in a second pass),
+//             'polygon' (buildings etc.: osmium export builds the areas) or 'indoor' (objects of all kinds plus the buildings round
+//             them, collectors/indoor.mjs)
+//   optional  the file may be missing from a run: publish then keeps the version that is live
 //   filter    osmium tags-filter expressions of the first pass (OR); polygons optionally `require` (AND, second filter)
 //   match     (tags) => boolean, which of the filtered objects belong to the theme (points, lines)
 //   record / lineRecord / polygonFeature   tags (+ geometry) -> record / GeoJSON feature (polygonFeature: one or an array;
@@ -19,6 +21,7 @@
 //   tippecanoe  extra tippecanoe arguments of the source's layer
 // Data © OpenStreetMap contributors (ODbL).
 
+import { INDOOR_FILTER } from './indoor.mjs';
 import { NET_LAYERS, NET_VARIANTS } from './netzplan.mjs';
 
 /** OPL escapes unsafe characters as %hex% */
@@ -677,6 +680,12 @@ export const THEMES = {
     filter: ROOF_TAGS.flatMap((k) => [`w/${k}`, `r/${k}`]), require: ['w/building', 'w/building:part', 'r/building', 'r/building:part'],
     polygonFeature: roofFeature, tippecanoe: ['--no-clipping', '--no-duplication', '--no-tile-size-limit', '--no-feature-limit'],
   },
+  // indoor plans: z15 only, every object whole in each tile it touches (a clipped room would grow walls along the tile edge), nothing dropped or
+  // simplified, all OSM tags. Detail 14 (16384 units per tile, ~5 cm): door nodes must stay on their walls. Europe first (osm-planet.yml)
+  indoor: {
+    geometry: 'indoor', zoom: [15, 15], file: 'indoor', layer: 'indoor', group: 'indoor', optional: true, filter: INDOOR_FILTER,
+    tippecanoe: ['-r1', '-b', '0', '--full-detail=14', '--no-clipping', '--no-line-simplification', '--no-tiny-polygon-reduction', '--no-feature-limit', '--no-tile-size-limit', '--no-tile-stats'],
+  },
 };
 
 // Network plans (collectors/netzplan.mjs): one file per variant (netz-<variant>) with the layers lines, labels and stations. All nine
@@ -696,5 +705,7 @@ for (const variant of Object.keys(NET_VARIANTS)) {
 export const sourcesOf = (file) => Object.entries(THEMES).filter(([, s]) => s.file === file).map(([id, s]) => ({ id, ...s }));
 /** the world files (= data sets the client reads), in registry order */
 export const FILES = [...new Set(Object.values(THEMES).map((s) => s.file))];
+/** files that a run may leave out */
+export const OPTIONAL_FILES = FILES.filter((f) => sourcesOf(f).every((s) => s.optional));
 /** release groups: group → files */
 export const GROUPS = Object.fromEntries([...new Set(Object.values(THEMES).map((s) => s.group))].map((g) => [g, [...new Set(Object.values(THEMES).filter((s) => s.group === g).map((s) => s.file))]]));

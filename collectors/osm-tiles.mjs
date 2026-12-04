@@ -2,12 +2,12 @@
 // (<theme>-<date>.pmtiles, named in meta.json). The themes are the registry in collectors/osm-themes.mjs (filter, fields, zoom,
 // geometry): cctv, blitzer, alpr, webcam, wind, resource (points, zoom 0-14), fahrradparken (bicycle parking: points for all,
 // outlines of the areas, zoom 10-14, clusters below), trees (single trees + the line layer `tree_lines`)
-// and roofs (buildings with roof tags as polygons), the last two z15 only, and netz-region/-stadt/-stadt-tram (network plans of
-// the rail lines, zoom 6-12, collectors/netzplan.mjs).
+// and roofs (buildings with roof tags as polygons), the last two z15 only, netz-region/-stadt/-stadt-tram (network plans of
+// the rail lines, zoom 6-12, collectors/netzplan.mjs) and indoor (indoor plans with the buildings round them, z15, collectors/indoor.mjs).
 //
 // The build reads the PLANET (planet-latest.osm.pbf, ~90 GB, from a mirror) once per job; the themes are sparse, so what is kept is small:
-//   build [--groups points,trees] [--out dir] [--pbf file] [--part file] [--date YYYY-MM-DD]
-//                                          downloads the planet (mirrors in order, first that works; or takes --pbf), writes the intermediates
+//   build [--groups points,trees] [--out dir] [--pbf file | --url address] [--part file] [--date YYYY-MM-DD]
+//                                          downloads the planet (mirrors in order, first that works; or --url: that extract; or takes --pbf), writes the intermediates
 //                                          (GeoJSON lines per source of the groups) to <out>/src/, deletes the planet after its last pass,
 //                                          builds the world PMTiles of the groups with tippecanoe into <out>/dist/ (+ heat/cctv.json), and
 //                                          writes <part> (JSON: file names, sizes, feature counts) for `publish`
@@ -17,18 +17,20 @@
 //                                          --manifest: the bucket's manifest.json is updated in place (new files in, deleted ones out)
 // Groups (GROUPS in the registry) are the units of work of the two jobs: `points` + `trees` + `netz` read nodes (one streamed pass, which
 // also hands over the relations) and then once more for the nodes of ways (tree lines) and of rail routes (netz); polygons (the areas of
-// fahrradparken, `roofs`) need ways, relations and their nodes (osmium needs the file on disk for that, several passes). Data © OpenStreetMap contributors (ODbL).
+// fahrradparken, `roofs`) need ways, relations and their nodes (osmium needs the file on disk for that, several passes), `indoor` likewise
+// (its job reads a Europe extract, --url). Data © OpenStreetMap contributors (ODbL).
 
 import { execFileSync, spawn } from 'node:child_process';
 import { copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
+import { BUILDING_FILTER, indoorSelection } from './indoor.mjs';
 import { RULES } from './manifest.mjs';
 import { NET_VARIANTS, modeOf, netzplan, stopMembers } from './netzplan.mjs';
-import { THEMES, FILES, GROUPS, sourcesOf, lineFeature, lineFeatureOf, treeLineRecord, bridgeLineRecord, bridgeLineFeature, bridgeArea, stepsRecord, stepsFeature, inclineOf, handrailOf, isBridgeLine, isStepsLine, parseNode, parseWay, parseRelation, parseEnforcement, metres, simplify, treeRecord, record, speedRecord, alprRecord, webcamRecord, windRecord, resourceRecord, LINE_FIELDS, LINE_TOLERANCE, ROOF_KEEP, ROOF_TAGS, roofFeature, fieldDefault, recordFeature, parkingRecord, parkingArea, parkingKeys, ringCentre, PARKING_FIELDS, PARKING_AREA_LAYER, PARKING_STEPS, ORTE_CATEGORIES, ORTE_FIELDS, orteCategory, orteRecord, orteArea, orteFilter, isOrt } from './osm-themes.mjs';
+import { THEMES, FILES, GROUPS, OPTIONAL_FILES, sourcesOf, lineFeature, lineFeatureOf, treeLineRecord, bridgeLineRecord, bridgeLineFeature, bridgeArea, stepsRecord, stepsFeature, inclineOf, handrailOf, isBridgeLine, isStepsLine, parseNode, parseWay, parseRelation, parseEnforcement, metres, simplify, treeRecord, record, speedRecord, alprRecord, webcamRecord, windRecord, resourceRecord, LINE_FIELDS, LINE_TOLERANCE, ROOF_KEEP, ROOF_TAGS, roofFeature, fieldDefault, recordFeature, parkingRecord, parkingArea, parkingKeys, ringCentre, PARKING_FIELDS, PARKING_AREA_LAYER, PARKING_STEPS, ORTE_CATEGORIES, ORTE_FIELDS, orteCategory, orteRecord, orteArea, orteFilter, isOrt } from './osm-themes.mjs';
 
-export { THEMES, FILES, GROUPS, sourcesOf, lineFeature, lineFeatureOf, treeLineRecord, bridgeLineRecord, bridgeLineFeature, bridgeArea, stepsRecord, stepsFeature, inclineOf, handrailOf, isBridgeLine, isStepsLine, parseNode, parseWay, parseRelation, parseEnforcement, metres, simplify, treeRecord, record, speedRecord, alprRecord, webcamRecord, windRecord, resourceRecord, LINE_FIELDS, LINE_TOLERANCE, ROOF_KEEP, ROOF_TAGS, roofFeature, fieldDefault, parkingRecord, parkingArea, parkingKeys, ringCentre, PARKING_FIELDS, PARKING_AREA_LAYER, PARKING_STEPS, ORTE_CATEGORIES, ORTE_FIELDS, orteCategory, orteRecord, orteArea, orteFilter, isOrt };
+export { THEMES, FILES, GROUPS, OPTIONAL_FILES, sourcesOf, lineFeature, lineFeatureOf, treeLineRecord, bridgeLineRecord, bridgeLineFeature, bridgeArea, stepsRecord, stepsFeature, inclineOf, handrailOf, isBridgeLine, isStepsLine, parseNode, parseWay, parseRelation, parseEnforcement, metres, simplify, treeRecord, record, speedRecord, alprRecord, webcamRecord, windRecord, resourceRecord, LINE_FIELDS, LINE_TOLERANCE, ROOF_KEEP, ROOF_TAGS, roofFeature, fieldDefault, parkingRecord, parkingArea, parkingKeys, ringCentre, PARKING_FIELDS, PARKING_AREA_LAYER, PARKING_STEPS, ORTE_CATEGORIES, ORTE_FIELDS, orteCategory, orteRecord, orteArea, orteFilter, isOrt };
 
 /** the planet from these mirrors, in this order (measured 2026-11: gwdg ~145 MB/s, planet.openstreetmap.org ~45, fau ~27, bbbike ~10) */
 export const PLANET_MIRRORS = [
@@ -223,9 +225,20 @@ export async function downloadFirst(urls, file, dl = (u, f) => download(u, f, 4)
   throw last ?? new Error('no mirror given');
 }
 
-/** the `-x print_record_separator=false` GeoJSON lines of an osmium export, parsed */
-async function* geojsonLines(file) {
-  for await (const line of createInterface({ input: createReadStream(file), crlfDelay: Infinity })) if (line) yield JSON.parse(line);
+/** the `-x print_record_separator=false` GeoJSON lines of an osmium export (a file or a stream), parsed */
+async function* geojsonLines(source) {
+  const input = typeof source === 'string' ? createReadStream(source) : source;
+  for await (const line of createInterface({ input, crlfDelay: Infinity })) if (line) yield JSON.parse(line);
+}
+
+/** the GeoJSON features a command writes to stdout, as they come (nothing of them on disk); throws when it fails */
+async function* geojsonFrom(cmd) {
+  const proc = spawn('bash', ['-c', `set -o pipefail; ${cmd}`], { stdio: ['ignore', 'pipe', 'inherit'] });
+  // listen before reading: see pass 1
+  const closed = new Promise((res) => proc.on('close', res));
+  yield* geojsonLines(proc.stdout);
+  const code = await closed;
+  if (code !== 0) throw new Error(`pipeline failed (exit ${code}): ${cmd.slice(0, 120)}`);
 }
 
 
@@ -345,6 +358,53 @@ async function extractNetz(dir, pbf, relations, sources) {
   return counts;
 }
 
+/**
+ * Indoor plans (geometry 'indoor') as <dir>/<id>.geojsonl, which objects and buildings: collectors/indoor.mjs. Two filters over the extract
+ * (the objects; all buildings), then the objects are exported to a file (read twice) and the buildings streamed: each is tested against the
+ * indoor areas held in memory and dropped again, so neither disk nor memory holds the export of all buildings. `consume`: delete the
+ * extract once both filters have read it. Returns the number of features written.
+ */
+async function extractIndoor(dir, pbf, id, source, { consume = false } = {}) {
+  const tmp = join(dir, `indoor-tmp-${id}`);
+  mkdirSync(tmp, { recursive: true });
+  const [objects, raw, buildings, roofs, context] = ['objects.osm.pbf', 'objects.geojsonseq', 'buildings.osm.pbf', 'roofs.geojsonl', 'context.geojsonl'].map((f) => join(tmp, f));
+  // an index file of its own per export: osmium appends to one that exists, and the second export would then lose ways
+  const exporting = (from) => `osmium export -i sparse_file_array,"${from}.idx" -a type,id -f geojsonseq -x print_record_separator=false "${from}"`;
+  await sh(`osmium tags-filter --overwrite -o "${objects}" "${pbf}" ${source.filter.join(' ')}`);
+  await sh(`osmium tags-filter --overwrite -o "${buildings}" "${pbf}" ${BUILDING_FILTER.join(' ')}`);
+  if (consume) rmSync(pbf, { force: true });
+  await sh(`${exporting(objects)} --overwrite -o "${raw}"`);
+  for (const f of [objects, `${objects}.idx`]) rmSync(f, { force: true });
+
+  const selection = indoorSelection();
+  const out = lineWriter(join(dir, `${id}.geojsonl`));
+  let n = 0;
+  const write = async (f) => {
+    await out.write(JSON.stringify(f));
+    n++;
+  };
+  const aside = { context: lineWriter(context), roof: lineWriter(roofs) };
+  const take = async (f, verdict) => {
+    if (verdict === 'write') await write(f);
+    else if (verdict) await aside[verdict].write(JSON.stringify(f));
+  };
+  for await (const f of geojsonLines(raw)) selection.seen(f);
+  for await (const f of geojsonLines(raw)) await take(f, selection.object(f));
+  rmSync(raw, { force: true });
+  for await (const f of geojsonFrom(exporting(buildings))) await take(f, selection.building(f));
+  rmSync(buildings, { force: true });
+  await aside.roof.close();
+  await aside.context.close();
+  // the roofs first: what stands near a kept roof counts as near
+  for await (const f of geojsonLines(roofs)) if (selection.roof(f)) await write(f);
+  for await (const f of geojsonLines(context)) if (selection.context(f)) await write(f);
+  await out.close();
+  rmSync(tmp, { recursive: true, force: true });
+  const s = selection.stats;
+  console.log(`${id}: ${n} features (${s.anchors} indoor areas, ${s.buildings} buildings round them, ${s.roofs} more roofs, ${s.context} objects without level near them, ${s.tooLarge} too large and left out)`);
+  return n;
+}
+
 const entries = (geometry, groups) => Object.entries(THEMES).filter(([, s]) => s.geometry === geometry && groups.includes(s.group));
 
 /** writes the intermediates (GeoJSON lines per source) of the given groups to <outDir>/src/; `consume`: delete the planet after the last pass */
@@ -420,6 +480,8 @@ async function extract(pbf, outDir, { groups, consume = false }) {
   }
   if (netz.length) Object.assign(counts, await timed('netz: stop nodes (second pass over the planet) and plans', () => extractNetz(dir, pbf, routes, netz)));
   for (const [id, s] of polygons) counts[id] = await timed(`polygons ${id}: filter and export`, () => extractPolygons(dir, pbf, id, s));
+  // last: with `consume` it deletes the extract before its exports (they need the disk)
+  for (const [id, s] of entries('indoor', groups)) counts[id] = await timed(`indoor ${id}: objects and the buildings round them`, () => extractIndoor(dir, pbf, id, s, { consume }));
   if (consume) rmSync(pbf, { force: true }); // the last pass over the planet is done: the disk is needed for the rest
   console.log(`${key}: ${Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(', ')} (${Math.round((Date.now() - t0) / 1000)} s)`);
   return counts;
@@ -601,7 +663,7 @@ export function publish(partsDir, distDir, { prev, deleteList, manifest: manifes
   const parts = readdirSync(partsDir).filter((f) => f.endsWith('.json')).map((f) => readJson(join(partsDir, f)));
   if (!parts.length) throw new Error(`no part files in ${partsDir}`);
   const built = new Set(parts.flatMap((p) => p.groups ?? []));
-  const absent = Object.keys(GROUPS).filter((g) => !built.has(g));
+  const absent = Object.keys(GROUPS).filter((g) => !built.has(g) && !GROUPS[g].every((f) => OPTIONAL_FILES.includes(f)));
   if (absent.length) throw new Error(`no part for the groups ${absent.join(', ')}: publishing would drop their files from meta.json`);
   const files = {}, sets = {};
   let heatCells = 0;
@@ -610,9 +672,16 @@ export function publish(partsDir, distDir, { prev, deleteList, manifest: manifes
     Object.assign(sets, p.sets);
     heatCells += Object.values(p.heatCells ?? {}).reduce((a, b) => a + b, 0);
   }
+  const prevMeta = prev && existsSync(prev) ? readJson(prev) : null;
+  // an optional file that this run did not build stays as it is live
+  const kept = OPTIONAL_FILES.filter((f) => !files[f] && prevMeta?.files?.[f]);
+  for (const f of kept) {
+    files[f] = prevMeta.files[f];
+    sets[f] = prevMeta.sets[f];
+    console.log(`${f}: not built in this run, ${files[f]} stays`);
+  }
   const dataAt = parts.map((p) => p.dataAt ?? now);
   const meta = { format: FORMAT, at: now, version: date, files, sets, regions: 1, oldest: Math.min(...dataAt), newest: Math.max(...dataAt), heatCells };
-  const prevMeta = prev && existsSync(prev) ? readJson(prev) : null;
   const { retired, deletable } = retireVersions(prevMeta, files, now);
   meta.retired = retired;
   mkdirSync(distDir, { recursive: true });
@@ -626,7 +695,7 @@ export function publish(partsDir, distDir, { prev, deleteList, manifest: manifes
       const [, source = '', license = ''] = RULES.find(([re]) => re.test(key)) ?? [];
       m[key] = { updated: new Date(now).toISOString(), bytes, source, license };
     };
-    for (const [f, name] of Object.entries(files)) add(name, sets[f].bytes);
+    for (const [f, name] of Object.entries(files)) if (!kept.includes(f)) add(name, sets[f].bytes);
     for (const p of parts) for (const [key, bytes] of Object.entries(p.extra ?? {})) add(key, bytes);
     add('meta.json', statSync(join(distDir, 'meta.json')).size);
     add('LICENSE.txt', statSync(join(distDir, 'LICENSE.txt')).size);
@@ -669,7 +738,8 @@ async function build(opt) {
   if (!pbf) {
     pbf = join(out, 'planet.osm.pbf');
     consume = true;
-    const urls = process.env.PLANET_URL ? [process.env.PLANET_URL, ...PLANET_MIRRORS] : PLANET_MIRRORS;
+    // --url: that extract and nothing else (never the planet in its place: the job's disk is planned for it)
+    const urls = opt.url ? [opt.url] : process.env.PLANET_URL ? [process.env.PLANET_URL, ...PLANET_MIRRORS] : PLANET_MIRRORS;
     const used = await timed('download of the planet', () => downloadFirst(urls, pbf));
     console.log(`planet from ${used}: ${(statSync(pbf).size / 1e9).toFixed(1)} GB`);
   }
@@ -690,7 +760,7 @@ async function main() {
     if (!partsDir || !distDir) throw new Error('usage: osm-tiles publish <partsDir> <distDir> [--prev meta.json] [--delete-list f] [--manifest manifest.json] [--date YYYY-MM-DD]');
     publish(partsDir, distDir, { prev: opt.prev, deleteList: opt['delete-list'], manifest: opt.manifest, date: opt.date });
   } else {
-    throw new Error('usage: osm-tiles build [--groups points,trees] [--out dir] [--pbf file] [--part file] [--date d] | publish <partsDir> <distDir> [--prev meta.json] [--delete-list f]');
+    throw new Error('usage: osm-tiles build [--groups points,trees] [--out dir] [--pbf file | --url address] [--part file] [--date d] | publish <partsDir> <distDir> [--prev meta.json] [--delete-list f]');
   }
 }
 
