@@ -67,6 +67,10 @@ jobs:
             groups: roofs
           - name: orte
             groups: orte
+          - name: roads
+            groups: roads
+            url: https://download.geofabrik.de/europe-latest.osm.pbf
+            optional: true
           - name: indoor
             groups: indoor
             url: https://download.geofabrik.de/europe-latest.osm.pbf

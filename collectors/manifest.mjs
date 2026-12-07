@@ -50,7 +50,7 @@ export const RULES = [
   [/^meta\.json$/, 'Orbismap/data collectors', 'n/a'],
   // orbis-osm
   [/^indoor(-\d{4}-\d{2}-\d{2})?\.pmtiles/, 'OpenStreetMap, Europe extract (https://download.geofabrik.de/europe.html)', ODBL],
-  [/^((cctv|blitzer|alpr|webcam|wind|resource|fahrradparken|orte|brunnel|trees|roofs|netz-[a-z-]+?)(-\d{4}-\d{2}-\d{2})?\.pmtiles|heat\/)/, 'OpenStreetMap planet file (https://planet.openstreetmap.org)', ODBL],
+  [/^((cctv|blitzer|alpr|webcam|wind|resource|fahrradparken|orte|brunnel|trees|roofs|roads|netz-[a-z-]+?)(-\d{4}-\d{2}-\d{2})?\.pmtiles|heat\/)/, 'OpenStreetMap planet file (https://planet.openstreetmap.org)', ODBL],
   // orbis-wetter
   [/^v1\/static\/dem\//, 'Mapzen Terrain Tiles / Terrarium z5 (https://registry.opendata.aws/terrain-tiles; SRTM, GMTED2010, ETOPO1 u. a., https://github.com/tilezen/joerd/blob/master/docs/attribution.md), resampled to 0.5 deg / 0.125 deg OWX (collectors/wetter-dem.py)', 'AWS Open Data terrain tiles, free use with attribution of the underlying sources (SRTM/NASA public domain, GMTED2010/USGS public domain, ETOPO1/NOAA public domain)'],
   [/^LICENSE\.txt$/, 'Orbismap/data collectors', ODBL],

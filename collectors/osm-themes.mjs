@@ -6,14 +6,14 @@
 //             (trees: layers `trees` and `tree_lines`)
 //   layer     layer name inside the file
 //   group     which job builds it (osm-planet.yml): points + trees + netz + brunnel = the node job, roofs = the roofs job (its filter takes so
-//             much disk that it has a runner of its own), indoor = the indoor job (a Europe extract instead of the planet)
+//             much disk that it has a runner of its own), roads = the roads job, indoor = the indoor job (a Europe extract instead of the planet)
 //   geometry  'point' (OSM nodes, streamed once), 'line' (ways: node refs from the stream, positions fetched in a second pass),
-//             'polygon' (buildings etc.: osmium export builds the areas) or 'indoor' (objects of all kinds plus the buildings round
+//             'polygon' (buildings etc.: osmium export builds the areas), 'way' (very many ways: osmium export builds the lines) or 'indoor' (objects of all kinds plus the buildings round
 //             them, collectors/indoor.mjs)
 //   optional  the file may be missing from a run: publish then keeps the version that is live
 //   filter    osmium tags-filter expressions of the first pass (OR); polygons optionally `require` (AND, second filter)
 //   match     (tags) => boolean, which of the filtered objects belong to the theme (points, lines)
-//   record / lineRecord / polygonFeature   tags (+ geometry) -> record / GeoJSON feature (polygonFeature: one or an array;
+//   record / lineRecord / polygonFeature / wayFeature   tags (+ geometry) -> record / GeoJSON feature (polygonFeature: one or an array;
 //             `attributes`: object attributes osmium export adds to the properties, e.g. 'type,id')
 //   fields    property names of a point record after [lon, lat] (FIELDS)
 //   zoom      [min, max] of the pmtiles; low: below LOW_ZOOM_END only an attribute-free layer `<layer>_lo` (see lowZoomPoints);
@@ -622,6 +622,84 @@ export function stepsRecord(t, coords) {
   return line && [line, count, incline, handrail, ramp, layerOf(t.layer)];
 }
 
+// --- roads (file roads) ------------------------------------------------------------------------------------------------------
+
+/**
+ * What the app's base tiles (OpenMapTiles) leave out of a street: widths, lanes, what takes room on the carriageway. The app matches the
+ * lines to its own by geometry (orbis-map, src/features/strassen/). Values are stored as read, the app decides how wide that makes a road.
+ */
+export const ROAD_HIGHWAYS = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'motorway_link', 'trunk_link', 'primary_link', 'secondary_link',
+  'tertiary_link', 'unclassified', 'residential', 'living_street', 'service', 'road', 'busway'];
+/** the keys that can make a street worth a record (osmium expressions: a trailing * takes every key that starts like that) */
+const ROAD_KEYS = ['width', 'width:*', 'est_width', 'lanes', 'lanes:*', 'turn:lanes', 'turn:lanes:*', 'parking:*', 'cycleway', 'cycleway:*', 'lane_markings'];
+
+const first = (t, ...keys) => keys.map((k) => t[k]?.trim().toLowerCase()).find((v) => v);
+const count = (v) => (/^\s*\d{1,2}\s*$/.test(v ?? '') && Number(v) > 0 ? Number(v) : '');
+
+/**
+ * Parking on one side as far as it takes room on the carriageway: 'lane' (parallel), 'diagonal', 'perpendicular', 'half' (half on the
+ * kerb), 'no' (none there: forbidden, in bays beside it, on the kerb), '' (not said). Both tagging schemes, old and new.
+ */
+export function parkingOn(t, side) {
+  const where = first(t, `parking:${side}`, 'parking:both');
+  const old = first(t, `parking:lane:${side}`, 'parking:lane:both');
+  const how = first(t, `parking:${side}:orientation`, 'parking:both:orientation') ?? old;
+  const oriented = how === 'diagonal' || how === 'perpendicular' ? how : 'lane';
+  if (where === 'lane' || where === 'yes') return oriented;
+  if (where === 'half_on_kerb') return 'half';
+  if (['no', 'separate', 'street_side', 'on_kerb', 'shoulder'].includes(where)) return 'no';
+  if (['parallel', 'diagonal', 'perpendicular'].includes(old)) {
+    const on = first(t, `parking:lane:${side}:${old}`, `parking:lane:both:${old}`);
+    return on === 'half_on_kerb' ? 'half' : ['on_kerb', 'street_side', 'painted_area_only'].includes(on) ? 'no' : oriented;
+  }
+  return ['no', 'no_parking', 'no_stopping', 'fire_lane', 'separate'].includes(old) ? 'no' : '';
+}
+
+/** a cycle lane on that side of the carriageway: 'lane', 'no' (none there, or a track beside it), '' (not said) */
+export function cycleOn(t, side) {
+  const v = first(t, `cycleway:${side}`, 'cycleway:both', 'cycleway');
+  if (v === 'lane' || v === 'opposite_lane') return 'lane';
+  return v ? 'no' : '';
+}
+
+export const ROAD_FIELDS = ['highway', 'width', 'lanes', 'lanes_f', 'lanes_b', 'width_lanes', 'turn', 'turn_f', 'turn_b', 'park_l', 'park_r',
+  'cycle_l', 'cycle_r', 'sidewalk', 'markings', 'placement', 'oneway', 'layer'];
+
+/** a street with at least one of these says something the base tiles do not */
+const ROAD_SAYS = ['width', 'lanes', 'lanes_f', 'lanes_b', 'width_lanes', 'turn', 'turn_f', 'turn_b', 'park_l', 'park_r', 'cycle_l', 'cycle_r', 'markings'];
+
+/** GeoJSON LineString feature of a street from an `osmium export` line, or null (no street, or nothing to add to the base tiles) */
+export function roadFeature(f) {
+  const t = f.properties ?? {}, g = f.geometry;
+  if (g?.type !== 'LineString' || !ROAD_HIGHWAYS.includes(t.highway) || t.area === 'yes') return null;
+  const values = {
+    highway: t.highway,
+    width: metres(t['width:carriageway'] ?? t.width ?? t.est_width, 60, 1),
+    lanes: count(t.lanes),
+    lanes_f: count(t['lanes:forward']),
+    lanes_b: count(t['lanes:backward']),
+    width_lanes: short(t['width:lanes'], 80),
+    turn: short(t['turn:lanes'], 120),
+    turn_f: short(t['turn:lanes:forward'], 120),
+    turn_b: short(t['turn:lanes:backward'], 120),
+    park_l: parkingOn(t, 'left'),
+    park_r: parkingOn(t, 'right'),
+    cycle_l: cycleOn(t, 'left'),
+    cycle_r: cycleOn(t, 'right'),
+    sidewalk: oneOf(t.sidewalk, ['both', 'left', 'right', 'no', 'none', 'separate']),
+    markings: t.lane_markings === 'no' ? 'no' : '',
+    placement: short(t.placement, 24),
+    oneway: t.oneway === '-1' ? -1 : t.oneway === 'yes' || t.junction === 'roundabout' ? 1 : '',
+    layer: layerOf(t.layer),
+  };
+  if (!ROAD_SAYS.some((k) => values[k] !== '')) return null;
+  const line = keepLine(g.coordinates);
+  if (!line) return null;
+  const props = {};
+  for (const k of ROAD_FIELDS) if (values[k] !== '') props[k] = values[k];
+  return { type: 'Feature', geometry: { type: 'LineString', coordinates: line }, properties: props };
+}
+
 // --- the registry --------------------------------------------------------------------------------------------------------
 
 /** refines the kind of speed cameras by their enforcement relations (relations come after all nodes in the stream) */
@@ -674,6 +752,13 @@ export const THEMES = {
   bridge_lines: { geometry: 'line', zoom: [14, 14], file: 'brunnel', layer: 'bridge_lines', group: 'brunnel', filter: BRIDGE_HINTS.map((k) => `w/${k}`), match: isBridgeLine, lineRecord: bridgeLineRecord, lineFeature: bridgeLineFeature, tippecanoe: BRUNNEL_TIPPECANOE },
   bridge_areas: { geometry: 'polygon', zoom: [14, 14], file: 'brunnel', layer: 'bridge_areas', group: 'brunnel', filter: ['w/man_made=bridge', 'r/man_made=bridge'], attributes: 'type,id', polygonFeature: bridgeArea, tippecanoe: BRUNNEL_TIPPECANOE },
   steps: { geometry: 'line', zoom: [14, 14], file: 'brunnel', layer: 'steps', group: 'brunnel', filter: ['w/highway=steps'], match: isStepsLine, lineRecord: stepsRecord, lineFeature: stepsFeature, tippecanoe: BRUNNEL_TIPPECANOE },
+  // streets: width, lanes, parking and cycle lanes for the 3D view, z14 only. Millions of ways, so through osmium export (locations on
+  // disk) like the polygons, not through the in-memory second pass of `line`. Europe first (osm-planet.yml)
+  roads: {
+    geometry: 'way', zoom: [14, 14], file: 'roads', layer: 'roads', group: 'roads', optional: true,
+    filter: [`w/highway=${ROAD_HIGHWAYS.join(',')}`], require: ROAD_KEYS.map((k) => `w/${k}`), wayFeature: roadFeature,
+    tippecanoe: ['-r1', '-b', '0', '--no-tile-size-limit', '--no-feature-limit', '--no-tile-stats'],
+  },
   // roof shapes (buildings and building parts with a roof tag), z15 only; whole buildings, each in exactly ONE tile (no clipping: the app lays the roof planes over the bounding rectangle of the outline)
   roofs: {
     geometry: 'polygon', zoom: [15, 15], file: 'roofs', layer: 'roofs', group: 'roofs',
