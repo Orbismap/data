@@ -42,7 +42,7 @@ describe('indoor objects', () => {
 
   it('is an optional z15 file of its own group', () => {
     expect(THEMES.indoor).toMatchObject({ file: 'indoor', layer: 'indoor', group: 'indoor', zoom: [15, 15] });
-    expect(OPTIONAL_FILES).toEqual(['indoor']);
+    expect(OPTIONAL_FILES).toEqual(['roads', 'indoor']);
   });
 });
 

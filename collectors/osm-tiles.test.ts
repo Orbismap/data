@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error plain .mjs collector
 import { FIELDS, LINES, lineFeature, lineFeatureOf, bridgeLineRecord, bridgeLineFeature, bridgeArea, stepsRecord, stepsFeature, inclineOf, handrailOf, isBridgeLine, isStepsLine, metres, parseNode, parseWay, parseRelation, parseEnforcement, simplify, toFeature, treeLineRecord, treeRecord, SET_ZOOM, SETS, FILES, GROUPS, THEMES, FORMAT, retireVersions, roofFeature, retryAfterSeconds, backoffMs, download, downloadFirst, MirrorUnreachable, publish, PLANET_MIRRORS, parkingRecord, parkingArea, ringCentre, parkingKeys, clusterPoints, orteCategory, orteRecord, orteArea, orteFilter, isOrt, ORTE_FIELDS } from './osm-tiles.mjs';
+import { cycleOn, parkingOn, roadFeature } from './osm-themes.mjs';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -78,7 +79,7 @@ describe('tree_lines layer', () => {
 describe('registry', () => {
   it('keeps the files, layers and fields the client reads', () => {
     expect(SETS).toEqual(['cctv', 'blitzer', 'alpr', 'webcam', 'wind', 'resource', 'fahrradparken', 'orte', 'trees']);
-    expect(FILES).toEqual([...SETS, 'brunnel', 'roofs', 'indoor', 'netz-region', 'netz-stadt', 'netz-stadt-tram']);
+    expect(FILES).toEqual([...SETS, 'brunnel', 'roads', 'roofs', 'indoor', 'netz-region', 'netz-stadt', 'netz-stadt-tram']);
     expect(THEMES['netz_stadt-tram_stations']).toMatchObject({ file: 'netz-stadt-tram', layer: 'stations' });
     expect(FIELDS.cctv).toEqual(['dir', 'surveillance', 'ctype', 'mount', 'guard', 'operator', 'id']);
     expect(FIELDS.blitzer).toEqual(['dir', 'kind', 'speed', 'operator', 'ref', 'id']);
@@ -94,13 +95,14 @@ describe('registry', () => {
       if (s.geometry === 'line') expect(typeof s.lineRecord === 'function' && typeof s.match === 'function', id).toBeTruthy();
       if (s.geometry === 'netz') expect(s.variant, id).toBeTruthy();
       if (s.geometry === 'polygon') expect(typeof s.polygonFeature === 'function', id).toBeTruthy();
+      if (s.geometry === 'way') expect(typeof s.wayFeature === 'function', id).toBeTruthy();
     }
   });
 
   it('roofs and trees are z15 only, orte z14 only, the groups are the units of the jobs', () => {
     expect(THEMES.roofs.zoom).toEqual([15, 15]);
     expect(THEMES.orte.zoom).toEqual([14, 14]);
-    expect(GROUPS).toEqual({ points: ['cctv', 'blitzer', 'alpr', 'webcam', 'wind', 'resource', 'fahrradparken'], orte: ['orte'], brunnel: ['brunnel'], trees: ['trees'], roofs: ['roofs'], indoor: ['indoor'], netz: ['netz-region', 'netz-stadt', 'netz-stadt-tram'] });
+    expect(GROUPS).toEqual({ points: ['cctv', 'blitzer', 'alpr', 'webcam', 'wind', 'resource', 'fahrradparken'], orte: ['orte'], brunnel: ['brunnel'], trees: ['trees'], roads: ['roads'], roofs: ['roofs'], indoor: ['indoor'], netz: ['netz-region', 'netz-stadt', 'netz-stadt-tram'] });
   });
 });
 
@@ -552,5 +554,34 @@ describe('brunnel (bridges and steps)', () => {
     expect(lineFeature(rec!)).toEqual(lineFeatureOf(['kind', 'species', 'height', 'leaf_type', 'leaf_cycle'], ['kind'])(rec!));
     expect(lineFeature(rec!).properties).toEqual({ kind: 'row', species: 'Tilia', height: 8 });
     expect(lineFeature(treeLineRecord({ barrier: 'hedge' }, [[8, 50], [8.001, 50]])!).properties).toEqual({ kind: 'hedge' });
+  });
+});
+
+describe('roads (widths and lanes)', () => {
+  const line = { type: 'LineString', coordinates: [[13.1, 52.1], [13.2, 52.2]] };
+  const road = (properties: Record<string, string>) => roadFeature({ properties, geometry: line });
+
+  it('keeps what the base tiles do not hold, nothing else', () => {
+    expect(road({ highway: 'secondary', 'width:carriageway': '12,5 m', lanes: '2', 'parking:both': 'lane', 'cycleway:right': 'lane', oneway: 'yes', name: 'x' })!.properties)
+      .toEqual({ highway: 'secondary', width: 12.5, lanes: 2, park_l: 'lane', park_r: 'lane', cycle_r: 'lane', oneway: 1 });
+    expect(road({ highway: 'residential', name: 'x', oneway: 'yes' })).toBeNull();
+    expect(road({ highway: 'footway', width: '2' })).toBeNull();
+    expect(road({ highway: 'service', width: 'narrow' })).toBeNull();
+  });
+
+  it('parking: only what takes room on the carriageway, old and new tags', () => {
+    expect(parkingOn({ 'parking:right': 'lane', 'parking:right:orientation': 'diagonal' }, 'right')).toBe('diagonal');
+    expect(parkingOn({ 'parking:both': 'half_on_kerb' }, 'left')).toBe('half');
+    expect(parkingOn({ 'parking:left': 'street_side' }, 'left')).toBe('no');
+    expect(parkingOn({ 'parking:lane:both': 'parallel' }, 'left')).toBe('lane');
+    expect(parkingOn({ 'parking:lane:right': 'parallel', 'parking:lane:right:parallel': 'on_kerb' }, 'right')).toBe('no');
+    expect(parkingOn({ 'parking:lane:right': 'no_stopping' }, 'right')).toBe('no');
+    expect(parkingOn({}, 'left')).toBe('');
+  });
+
+  it('cycle lanes: a track beside the road takes nothing', () => {
+    expect(cycleOn({ cycleway: 'lane' }, 'left')).toBe('lane');
+    expect(cycleOn({ 'cycleway:right': 'track' }, 'right')).toBe('no');
+    expect(cycleOn({}, 'right')).toBe('');
   });
 });

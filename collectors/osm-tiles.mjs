@@ -292,7 +292,7 @@ async function extractLines(dir, pbf, waysFile, id, source) {
  * osmium export assembles the areas (closed ways and multipolygon relations). Offline per file, one pass each. Returns the number of
  * areas written (polygonFeature may make several features of one).
  */
-async function extractPolygons(dir, pbf, id, source) {
+async function extractPolygons(dir, pbf, id, source, geometry = 'polygon', toFeatures = source.polygonFeature) {
   const tmp = join(dir, `polygons-tmp-${id}`);
   mkdirSync(tmp, { recursive: true });
   const [s1, s2, raw] = ['s1.osm.pbf', 's2.osm.pbf', 'areas.geojsonseq'].map((f) => join(tmp, f));
@@ -303,12 +303,12 @@ async function extractPolygons(dir, pbf, id, source) {
   }
   const filtered = source.require ? s2 : s1;
   const attributes = source.attributes ? `-a ${source.attributes}` : '';
-  await sh(`osmium export --overwrite -i sparse_file_array,"${join(tmp, 'locations.idx')}" ${attributes} --geometry-types=polygon -f geojsonseq -x print_record_separator=false -o "${raw}" "${filtered}"`);
+  await sh(`osmium export --overwrite -i sparse_file_array,"${join(tmp, 'locations.idx')}" ${attributes} --geometry-types=${geometry} -f geojsonseq -x print_record_separator=false -o "${raw}" "${filtered}"`);
   rmSync(filtered, { force: true });
   const out = lineWriter(join(dir, `${id}.geojsonl`));
   let n = 0;
   for await (const f of geojsonLines(raw)) {
-    const made = source.polygonFeature(f);
+    const made = toFeatures(f);
     if (!made) continue;
     for (const feat of [made].flat()) await out.write(JSON.stringify(feat));
     n++;
@@ -480,6 +480,7 @@ async function extract(pbf, outDir, { groups, consume = false }) {
   }
   if (netz.length) Object.assign(counts, await timed('netz: stop nodes (second pass over the planet) and plans', () => extractNetz(dir, pbf, routes, netz)));
   for (const [id, s] of polygons) counts[id] = await timed(`polygons ${id}: filter and export`, () => extractPolygons(dir, pbf, id, s));
+  for (const [id, s] of entries('way', groups)) counts[id] = await timed(`ways ${id}: filter and export`, () => extractPolygons(dir, pbf, id, s, 'linestring', s.wayFeature));
   // last: with `consume` it deletes the extract before its exports (they need the disk)
   for (const [id, s] of entries('indoor', groups)) counts[id] = await timed(`indoor ${id}: objects and the buildings round them`, () => extractIndoor(dir, pbf, id, s, { consume }));
   if (consume) rmSync(pbf, { force: true }); // the last pass over the planet is done: the disk is needed for the rest
