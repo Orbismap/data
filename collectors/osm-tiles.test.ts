@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error plain .mjs collector
-import { FIELDS, LINES, lineFeature, lineFeatureOf, bridgeLineRecord, bridgeLineFeature, bridgeArea, stepsRecord, stepsFeature, inclineOf, handrailOf, isBridgeLine, isStepsLine, metres, parseNode, parseWay, parseRelation, parseEnforcement, simplify, toFeature, treeLineRecord, treeRecord, SET_ZOOM, SETS, FILES, GROUPS, THEMES, FORMAT, retireVersions, roofFeature, retryAfterSeconds, backoffMs, download, downloadFirst, MirrorUnreachable, publish, PLANET_MIRRORS, parkingRecord, parkingArea, ringCentre, parkingKeys, clusterPoints, orteCategory, orteRecord, orteArea, orteFilter, isOrt, ORTE_FIELDS } from './osm-tiles.mjs';
+import { carParkFeature, OPTIONAL_FILES, FIELDS, LINES, lineFeature, lineFeatureOf, bridgeLineRecord, bridgeLineFeature, bridgeArea, stepsRecord, stepsFeature, inclineOf, handrailOf, isBridgeLine, isStepsLine, metres, parseNode, parseWay, parseRelation, parseEnforcement, simplify, toFeature, treeLineRecord, treeRecord, SET_ZOOM, SETS, FILES, GROUPS, THEMES, FORMAT, retireVersions, roofFeature, retryAfterSeconds, backoffMs, download, downloadFirst, MirrorUnreachable, publish, PLANET_MIRRORS, parkingRecord, parkingArea, ringCentre, parkingKeys, clusterPoints, orteCategory, orteRecord, orteArea, orteFilter, isOrt, ORTE_FIELDS } from './osm-tiles.mjs';
 import { cycleOn, parkingOn, roadFeature } from './osm-themes.mjs';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -79,7 +79,7 @@ describe('tree_lines layer', () => {
 describe('registry', () => {
   it('keeps the files, layers and fields the client reads', () => {
     expect(SETS).toEqual(['cctv', 'blitzer', 'alpr', 'webcam', 'wind', 'resource', 'fahrradparken', 'orte', 'trees']);
-    expect(FILES).toEqual([...SETS, 'brunnel', 'roads', 'roofs', 'indoor', 'netz-region', 'netz-stadt', 'netz-stadt-tram']);
+    expect(FILES).toEqual([...SETS, 'brunnel', 'roads', 'roofs', 'parken', 'indoor', 'netz-region', 'netz-stadt', 'netz-stadt-tram']);
     expect(THEMES['netz_stadt-tram_stations']).toMatchObject({ file: 'netz-stadt-tram', layer: 'stations' });
     expect(FIELDS.cctv).toEqual(['dir', 'surveillance', 'ctype', 'mount', 'guard', 'operator', 'id']);
     expect(FIELDS.blitzer).toEqual(['dir', 'kind', 'speed', 'operator', 'ref', 'id']);
@@ -102,7 +102,7 @@ describe('registry', () => {
   it('roofs and trees are z15 only, orte z14 only, the groups are the units of the jobs', () => {
     expect(THEMES.roofs.zoom).toEqual([15, 15]);
     expect(THEMES.orte.zoom).toEqual([14, 14]);
-    expect(GROUPS).toEqual({ points: ['cctv', 'blitzer', 'alpr', 'webcam', 'wind', 'resource', 'fahrradparken'], orte: ['orte'], brunnel: ['brunnel'], trees: ['trees'], roads: ['roads'], roofs: ['roofs'], indoor: ['indoor'], netz: ['netz-region', 'netz-stadt', 'netz-stadt-tram'] });
+    expect(GROUPS).toEqual({ points: ['cctv', 'blitzer', 'alpr', 'webcam', 'wind', 'resource', 'fahrradparken'], orte: ['orte'], brunnel: ['brunnel'], trees: ['trees'], roads: ['roads'], roofs: ['roofs'], parken: ['parken'], indoor: ['indoor'], netz: ['netz-region', 'netz-stadt', 'netz-stadt-tram'] });
   });
 });
 
@@ -162,6 +162,23 @@ describe('relations', () => {
     expect(parseEnforcement('r6 Ttype=enforcement Mn7@device,w8@from')).toEqual({ tags: { type: 'enforcement' }, members: [{ ref: '7', role: 'device' }] });
     expect(parseRelation('n1 x1 y2')).toBeNull();
   });
+});
+
+describe('car parks', () => {
+  const ring = [[13.1, 52.1], [13.2, 52.1], [13.2, 52.2], [13.1, 52.1]];
+  const make = (properties: object, geometry: object = { type: 'Polygon', coordinates: [ring] }) => carParkFeature({ type: 'Feature', properties, geometry });
+  it('lots and spaces, with what the map draws differently', () => {
+    expect(make({ amenity: 'parking', surface: 'asphalt', name: 'P1' })).toEqual({ type: 'Feature', geometry: { type: 'MultiPolygon', coordinates: [[ring]] }, properties: { k: 'lot' } });
+    expect(make({ amenity: 'parking', surface: 'gravel', parking_space: 'disabled' })!.properties).toEqual({ k: 'lot', unpaved: 1 });
+    expect(make({ amenity: 'parking_space', parking_space: 'disabled', level: '0' })!.properties).toEqual({ k: 'space', kind: 'disabled' });
+    expect(make({ amenity: 'parking_space', parking_space: 'normal', layer: '1' })!.properties).toEqual({ k: 'space' });
+  });
+  it('drops garages, what is inside or below ground, and other things', () => {
+    for (const t of [{ parking: 'underground' }, { parking: 'multi-storey' }, { building: 'yes' }, { indoor: 'yes' }, { level: '-1' }, { level: '2' }, { layer: '-1' }, { covered: 'yes' }, { amenity: 'bicycle_parking' }])
+      expect(make({ amenity: 'parking', ...t }), JSON.stringify(t)).toBeNull();
+    expect(make({ amenity: 'parking' }, { type: 'Point', coordinates: [1, 2] })).toBeNull();
+  });
+  it('a failed job does not stop the other themes', () => expect(OPTIONAL_FILES).toContain('parken'));
 });
 
 describe('roofs theme', () => {

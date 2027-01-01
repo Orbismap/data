@@ -9,12 +9,13 @@ name: OSM planet
 #              roofs = Gruppe roofs (osmium braucht die Datei auf der Platte, zwei Durchgänge)
 #              orte  = Gruppe orte: Läden, Lokale, Apotheken … (Knoten gestreamt, Wege und Flächen über osmium export wie bei roofs; rund 20 Mio.
 #                      Orte, ~1-1,6 GB, deshalb ein eigener Job: der Polygon-Durchgang braucht die Platte für sich)
+#              parken = Gruppe parken: Parkplätze und Stellplätze als Flächen (osmium export wie bei roofs). Optional wie indoor
 #              indoor = Gruppe indoor: Innenpläne mit den Gebäuden darum, vorerst nur Europa (Geofabrik europe-latest statt des Planeten).
 #                      Optional: scheitert der Job, läuft `publish` trotzdem und lässt die bisherige indoor-Datei stehen
 #            Jeder andere Job lädt den Planeten (planet-latest.osm.pbf) vom ersten Mirror, der geht (gwdg ~145 MB/s, dann planet.openstreetmap.org,
 #            dann fau), filtert, löscht den Planeten nach dem letzten Durchgang, baut mit tippecanoe die Welt-Dateien (<thema>-<datum>.pmtiles)
 #            und lädt sie nach orbis-osm (neue Namen: nichts Laufendes wird überschrieben). meta.json wird dabei NICHT angefasst.
-#            `publish` verlangt einen Teil je Gruppe der Registry (außer indoor): scheitert EIN Job (auch `orte`), bleibt der ganze Stand der App
+#            `publish` verlangt einen Teil je Gruppe der Registry (außer den optionalen): scheitert EIN Job (auch `orte`), bleibt der ganze Stand der App
 #            einen Monat alt.
 #   publish  nur wenn alle Jobs durch sind: führt deren Teil-Dateien zu meta.json zusammen (der Verweis, den die App liest), lädt sie als
 #            letztes hoch und löscht abgelöste Versionen, deren CDN-Cachezeit (24 h) vorbei ist (die gerade abgelösten: osm-cleanup.yml). Scheitert ein Job, bleibt meta.json
@@ -67,6 +68,9 @@ jobs:
             groups: roofs
           - name: orte
             groups: orte
+          - name: parken
+            groups: parken
+            optional: true
           - name: roads
             groups: roads
             url: https://download.geofabrik.de/europe-latest.osm.pbf

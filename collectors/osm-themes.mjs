@@ -6,7 +6,7 @@
 //             (trees: layers `trees` and `tree_lines`)
 //   layer     layer name inside the file
 //   group     which job builds it (osm-planet.yml): points + trees + netz + brunnel = the node job, roofs = the roofs job (its filter takes so
-//             much disk that it has a runner of its own), roads = the roads job, indoor = the indoor job (a Europe extract instead of the planet)
+//             much disk that it has a runner of its own), roads = the roads job, parken = the car park job, indoor = the indoor job (a Europe extract instead of the planet)
 //   geometry  'point' (OSM nodes, streamed once), 'line' (ways: node refs from the stream, positions fetched in a second pass),
 //             'polygon' (buildings etc.: osmium export builds the areas), 'way' (very many ways: osmium export builds the lines) or 'indoor' (objects of all kinds plus the buildings round
 //             them, collectors/indoor.mjs)
@@ -387,6 +387,31 @@ export function parkingArea(f) {
   return [point, outline];
 }
 
+// --- car parks -----------------------------------------------------------------------------------------------------------
+
+/** `parking` values that are not an open area on the ground */
+const PARKING_COVERED = ['underground', 'multi-storey', 'rooftop', 'garage', 'garages', 'garage_boxes', 'carports', 'sheds'];
+const UNPAVED = ['unpaved', 'gravel', 'fine_gravel', 'compacted', 'pebblestone', 'ground', 'dirt', 'earth', 'grass', 'grass_paver', 'sand', 'mud', 'woodchips'];
+
+/**
+ * A car park or a single parking space as a polygon from `osmium export`, or null. Only what lies open on the ground: the spaces inside a
+ * garage seldom say so themselves, so a level, `indoor`, a covering or a layer below 0 drops them too. Properties: `k` 'lot' | 'space',
+ * `unpaved` 1 (surface), `kind` 'disabled' | 'charging' (spaces).
+ */
+export function carParkFeature(f) {
+  const t = f.properties ?? {}, g = f.geometry;
+  if ((t.amenity !== 'parking' && t.amenity !== 'parking_space') || (g?.type !== 'Polygon' && g?.type !== 'MultiPolygon')) return null;
+  if (PARKING_COVERED.includes(t.parking) || t.location === 'underground' || t.tunnel === 'yes' || t.covered === 'yes') return null;
+  if ((t.indoor && t.indoor !== 'no') || (t.building && t.building !== 'no') || (t.level && t.level !== '0') || Number(t.layer) < 0) return null;
+  const polys = roundPolygons(g);
+  if (!polys.length) return null;
+  const space = t.amenity === 'parking_space', props = { k: space ? 'space' : 'lot' };
+  if (UNPAVED.includes(t.surface)) props.unpaved = 1;
+  const kind = space ? oneOf(t.parking_space, ['disabled', 'charging']) : '';
+  if (kind) props.kind = kind;
+  return { type: 'Feature', geometry: { type: 'MultiPolygon', coordinates: polys }, properties: props };
+}
+
 // --- places (shops, cafés, pharmacies …) ---------------------------------------------------------------------------------
 
 /**
@@ -764,6 +789,13 @@ export const THEMES = {
     geometry: 'polygon', zoom: [15, 15], file: 'roofs', layer: 'roofs', group: 'roofs',
     filter: ROOF_TAGS.flatMap((k) => [`w/${k}`, `r/${k}`]), require: ['w/building', 'w/building:part', 'r/building', 'r/building:part'],
     polygonFeature: roofFeature, tippecanoe: ['--no-clipping', '--no-duplication', '--no-tile-size-limit', '--no-feature-limit'],
+  },
+  // car parks and single spaces, z15 only (the map overzooms it). Clipped at the tile edge with the default buffer (the app draws outlines: without
+  // a buffer the cut would show), nothing dropped or simplified: a space is 2.5 m wide. Optional, so that a failed job does not hold up the other themes
+  parken: {
+    geometry: 'polygon', zoom: [15, 15], file: 'parken', layer: 'parken', group: 'parken', optional: true,
+    filter: ['w/amenity=parking,parking_space', 'r/amenity=parking,parking_space'], polygonFeature: carParkFeature,
+    tippecanoe: ['--no-line-simplification', '--no-tiny-polygon-reduction', '--no-tile-size-limit', '--no-feature-limit', '--no-tile-stats'],
   },
   // indoor plans: z15 only, every object whole in each tile it touches (a clipped room would grow walls along the tile edge), nothing dropped or
   // simplified, all OSM tags. Detail 14 (16384 units per tile, ~5 cm): door nodes must stay on their walls. Europe first (osm-planet.yml)
